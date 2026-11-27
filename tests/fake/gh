@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# 测试用的假 gh：只实现 watchdog 用到的 `gh api` 路由，状态全在 $FAKE_STATE 目录里，不访问网络。
+# 每次写操作（非 GET）以 "METHOD path" 追加到 $FAKE_LOG。
+#   $FAKE_STATE/runners.json            orgs/*/actions/runners 的响应
+#   $FAKE_STATE/vars/<repo>__<name>     仓库变量的值
+#   $FAKE_STATE/runs/<repo>/<status>.json  actions/runs?status=<status> 的响应
+#   $FAKE_STATE/jobs/<run_id>.json      actions/runs/<id>/jobs 的响应
+#   FAKE_FAIL                           正则；匹配 "METHOD path" 的调用返回失败
+set -u
+[ "$1" = api ] || { echo "fake gh: only 'gh api' is supported" >&2; exit 2; }
+shift
+method=GET path='' name='' value=''
+while [ $# -gt 0 ]; do
+  case "$1" in
+  -X) method=$2; shift 2 ;;
+  -H) shift 2 ;;
+  --paginate) shift ;;
+  -f)
+    case "$2" in
+    name=*) name=${2#name=} ;;
+    value=*) value=${2#value=} ;;
+    esac
+    shift 2 ;;
+  *) path=$1; shift ;;
+  esac
+done
+call="$method $path"
+[ "$method" = GET ] || printf '%s\n' "$call" >> "$FAKE_LOG"
+if [ -n "${FAKE_FAIL:-}" ] && [[ $call =~ $FAKE_FAIL ]]; then
+  echo "gh: Server Error (HTTP 500)" >&2
+  exit 1
+fi
+notfound() { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+
+case "$method $path" in
+"GET orgs/"*"/actions/runners"*) cat "$FAKE_STATE/runners.json" ;;
+"GET repos/"*"/actions/variables?"*) echo '{"total_count":0,"variables":[]}' ;;
+"POST repos/"*"/actions/variables")
+  repo=$(cut -d/ -f3 <<< "$path")
+  f="$FAKE_STATE/vars/${repo}__$name"
+  [ -e "$f" ] && { echo "gh: Conflict (HTTP 409)" >&2; exit 1; }
+  printf '%s' "$value" > "$f" ;;
+*" repos/"*"/actions/variables/"*)
+  repo=$(cut -d/ -f3 <<< "$path") var=${path##*/}
+  f="$FAKE_STATE/vars/${repo}__$var"
+  [ -e "$f" ] || notfound
+  case "$method" in
+  GET) jq -n --arg n "$var" --rawfile v "$f" '{name: $n, value: $v}' ;;
+  PATCH) printf '%s' "$value" > "$f" ;;
+  DELETE) rm "$f" ;;
+  esac ;;
+"GET repos/"*"/actions/runs?status="*)
+  repo=$(cut -d/ -f3 <<< "$path") status=${path#*status=} status=${status%%&*}
+  cat "$FAKE_STATE/runs/$repo/$status.json" 2> /dev/null || echo '{"workflow_runs":[]}' ;;
+"GET repos/"*"/actions/runs/"*"/jobs"*)
+  id=$(cut -d/ -f6 <<< "$path")
+  cat "$FAKE_STATE/jobs/$id.json" ;;
+"GET repos/"*"/actions/runs/"*) echo '{"status":"completed"}' ;;
+"POST repos/"*"/actions/runs/"*) ;;
+*) echo "fake gh: unhandled $call" >&2; exit 2 ;;
+esac

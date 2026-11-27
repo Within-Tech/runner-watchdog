@@ -1,0 +1,202 @@
+#!/usr/bin/env bash
+# 自托管 runner 看门狗。每次运行检查一次带 $RUNNER_LABEL 标签的组织 runner：
+#   - 全部离线：记下各仓库 runs-on 变量的原值后删除（workflow 回退到 GitHub 托管 runner），
+#     并把仍排队等自托管 runner 的 job 取消后重跑。
+#   - 看门狗降级过、且连续 $RESTORE_AFTER 次检查在线：按记下的原值恢复变量。
+# 状态存在本仓库变量 $STATE_VAR（JSON）里；把其中 mode 设为 "disabled" 即暂停看门狗。
+# 依赖 gh、jq、curl；GH_TOKEN 需要：组织 Self-hosted runners 读，受管仓库与本仓库 Variables 读写、Actions 读写。
+set -euo pipefail
+
+: "${GH_TOKEN:?需要 GH_TOKEN}"
+ORG=${ORG:-Within-Tech}
+REPOS=${REPOS:-plum_backend plum_admin plum_chat plum-billing}
+VARS=${VARS:-CI_RUNS_ON AI_REVIEW_RUNS_ON}
+RUNNER_LABEL=${RUNNER_LABEL:-ai-review}
+STATE_REPO=${STATE_REPO:-runner-watchdog}
+STATE_VAR=${STATE_VAR:-RUNNER_WATCHDOG_STATE}
+RESTORE_AFTER=${RESTORE_AFTER:-2}
+RESAMPLE_SECONDS=${RESAMPLE_SECONDS:-60}
+CANCEL_WAIT_SECONDS=${CANCEL_WAIT_SECONDS:-90}
+DRY_RUN=${DRY_RUN:-false}
+FEISHU_WEBHOOK_TOKEN=${FEISHU_WEBHOOK_TOKEN:-}
+RUN_URL=${RUN_URL:-}
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+log() { printf '%s\n' "$*" >&2; }
+
+api() { gh api -H "X-GitHub-Api-Version: 2022-11-28" "$@"; }
+
+# 写操作统一走这里；DRY_RUN=true 时只打印。
+mutate() {
+  if [ "$DRY_RUN" = true ]; then
+    log "DRY_RUN: gh api $*"
+  else
+    api "$@" > /dev/null
+  fi
+}
+
+# 读仓库变量：找到时输出值并返回 0，不存在返回 3，其他错误返回 1。
+get_var() {
+  local out
+  if out=$(api "repos/$ORG/$1/actions/variables/$2" 2> "$tmp/err"); then
+    jq -r .value <<< "$out"
+    return 0
+  fi
+  grep -q 'HTTP 404' "$tmp/err" && return 3
+  cat "$tmp/err" >&2
+  return 1
+}
+
+# 写仓库变量：已存在则更新，否则创建。
+put_var() {
+  local rc=0
+  get_var "$1" "$2" > /dev/null || rc=$?
+  case $rc in
+  0) mutate -X PATCH "repos/$ORG/$1/actions/variables/$2" -f name="$2" -f value="$3" ;;
+  3) mutate -X POST "repos/$ORG/$1/actions/variables" -f name="$2" -f value="$3" ;;
+  *) return 1 ;;
+  esac
+}
+
+save_state() { put_var "$STATE_REPO" "$STATE_VAR" "$1"; }
+
+# 带 $RUNNER_LABEL 标签且在线的 runner 数（含忙碌的）。一次性 VM 留下的离线旧注册不计。
+online_count() {
+  api --paginate "orgs/$ORG/actions/runners?per_page=100" |
+    jq -s --arg l "$RUNNER_LABEL" \
+      '[.[].runners[] | select(.status == "online" and any(.labels[]; .name == $l))] | length'
+}
+
+# 发飞书卡片；失败只告警，不影响看门狗本身。
+notify() {
+  local title=$1 template=$2 text=$3 payload resp i
+  [ -n "$FEISHU_WEBHOOK_TOKEN" ] || { log "未配置 FEISHU_WEBHOOK_TOKEN，跳过通知"; return 0; }
+  [ "$DRY_RUN" = true ] && { log "DRY_RUN: 飞书通知 $title"; return 0; }
+  [ -n "$RUN_URL" ] && text="$text"$'\n'"[查看 workflow run]($RUN_URL)"
+  payload=$(jq -n --arg t "$title" --arg tpl "$template" --arg d "$text" \
+    '{msg_type: "interactive", card: {header: {title: {tag: "plain_text", content: $t}, template: $tpl},
+      elements: [{tag: "div", text: {tag: "lark_md", content: $d}}]}}')
+  for i in 1 2 3; do
+    resp=$(curl -sS --max-time 15 -X POST -H 'Content-Type: application/json' -d "$payload" \
+      "https://open.feishu.cn/open-apis/bot/v2/hook/$FEISHU_WEBHOOK_TOKEN" 2>&1 || true)
+    [ "$(jq -r '.code // empty' <<< "$resp" 2> /dev/null)" = 0 ] && return 0
+    sleep $((i * 5))
+  done
+  echo "::warning::飞书通知发送失败: $resp"
+}
+
+# 取消并重跑仍在排队等自托管 runner 的 run，输出处理过的 "repo#run_id"。
+# 只看已排队的 job：它们的 runs-on 在排队时就已确定，删变量不影响；还没创建的 job 会读到新变量。
+rescue_stuck() {
+  local repo status id stuck i
+  for repo in $REPOS; do
+    for status in queued in_progress; do
+      for id in $(api "repos/$ORG/$repo/actions/runs?status=$status&per_page=100" | jq -r '.workflow_runs[].id'); do
+        stuck=$(api "repos/$ORG/$repo/actions/runs/$id/jobs?filter=latest&per_page=100" |
+          jq --arg l "$RUNNER_LABEL" \
+            '[.jobs[] | select(.status == "queued" and (.labels | index("self-hosted")) and (.labels | index($l)))] | length')
+        [ "$stuck" -gt 0 ] || continue
+        log "重跑卡住的 run: $repo#$id"
+        # 调用 reusable workflow 的 run 普通取消常取消不掉，直接 force-cancel。
+        mutate -X POST "repos/$ORG/$repo/actions/runs/$id/force-cancel" || { log "force-cancel 失败: $repo#$id"; continue; }
+        if [ "$DRY_RUN" != true ]; then
+          for ((i = 0; i < CANCEL_WAIT_SECONDS; i += 5)); do
+            [ "$(api "repos/$ORG/$repo/actions/runs/$id" | jq -r .status)" = completed ] && break
+            sleep 5
+          done
+        fi
+        # 只重跑被取消的 job；不行（如 startup_failure）再整个重跑。
+        mutate -X POST "repos/$ORG/$repo/actions/runs/$id/rerun-failed-jobs" 2> /dev/null ||
+          mutate -X POST "repos/$ORG/$repo/actions/runs/$id/rerun" ||
+          { log "重跑失败: $repo#$id"; continue; }
+        echo "$repo#$id"
+      done
+    done
+  done
+}
+
+main() {
+  local state rc=0 mode online removed rescued checks now
+  now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  state=$(get_var "$STATE_REPO" "$STATE_VAR") || rc=$?
+  case $rc in
+  0) ;;
+  3) state='{"mode":"healthy","removed":[],"online_checks":0}' ;;
+  *) log "读取看门狗状态失败"; return 1 ;;
+  esac
+  mode=$(jq -r '.mode // "healthy"' <<< "$state")
+  if [ "$mode" = disabled ]; then
+    log "看门狗已暂停（$STATE_VAR.mode=disabled）"
+    return 0
+  fi
+  # 缺 Variables 权限时单个变量读到的也是 404，会被误当成"未设置"；先确认每个仓库都能列变量。
+  local repo
+  for repo in $REPOS $STATE_REPO; do
+    api "repos/$ORG/$repo/actions/variables?per_page=1" > /dev/null ||
+      { log "无法读取 $repo 的变量，检查 GH_TOKEN 的 Variables 权限"; return 1; }
+  done
+
+  online=$(online_count)
+  if [ "$online" -eq 0 ] && [ "$RESAMPLE_SECONDS" -gt 0 ]; then
+    # 一次性 VM 换新时会短暂离线，隔一会儿再确认，避免误切。
+    log "未发现在线的 $RUNNER_LABEL runner，${RESAMPLE_SECONDS}s 后复查"
+    sleep "$RESAMPLE_SECONDS"
+    online=$(online_count)
+  fi
+  log "mode=$mode online=$online"
+
+  if [ "$online" -eq 0 ]; then
+    if [ "$mode" = healthy ]; then
+      removed='[]'
+      local repo name value
+      for repo in $REPOS; do
+        for name in $VARS; do
+          rc=0
+          value=$(get_var "$repo" "$name") || rc=$?
+          case $rc in
+          0) removed=$(jq -c --arg r "$repo" --arg n "$name" --arg v "$value" '. + [{repo: $r, name: $n, value: $v}]' <<< "$removed") ;;
+          3) ;;
+          *) return 1 ;;
+          esac
+        done
+      done
+      # 先落状态再删变量：删到一半失败时，下次仍按记录恢复，不会丢原值。
+      save_state "$(jq -nc --argjson r "$removed" --arg t "$now" '{mode: "degraded", removed: $r, online_checks: 0, changed_at: $t}')"
+      jq -r '.[] | "\(.repo) \(.name)"' <<< "$removed" | while read -r repo name; do
+        log "删除变量 $repo/$name"
+        mutate -X DELETE "repos/$ORG/$repo/actions/variables/$name"
+      done
+      rescued=$(rescue_stuck)
+      notify "🔴 自托管 runner 离线，已切到 GitHub 托管 runner" red \
+        "带 \`$RUNNER_LABEL\` 标签的 runner 全部离线。
+已删除变量：$(jq -r 'map("\(.repo)/\(.name)") | join("、") | if . == "" then "无（本来就未设置）" else . end' <<< "$removed")
+已重跑排队中的 run：$(echo "$rescued" | grep -c . || true) 个
+恢复在线并连续 $RESTORE_AFTER 次检查正常后会自动加回。"
+    else
+      [ "$(jq -r '.online_checks // 0' <<< "$state")" -eq 0 ] ||
+        save_state "$(jq -c '.online_checks = 0' <<< "$state")"
+      rescue_stuck > /dev/null
+    fi
+    return 0
+  fi
+
+  [ "$mode" = degraded ] || return 0
+  checks=$(($(jq -r '.online_checks // 0' <<< "$state") + 1))
+  if [ "$checks" -lt "$RESTORE_AFTER" ]; then
+    log "runner 已在线，第 $checks/$RESTORE_AFTER 次，暂不恢复"
+    save_state "$(jq -c --argjson c "$checks" '.online_checks = $c' <<< "$state")"
+    return 0
+  fi
+  jq -c '.removed[]' <<< "$state" | while read -r item; do
+    log "恢复变量 $(jq -r '"\(.repo)/\(.name)"' <<< "$item")"
+    put_var "$(jq -r .repo <<< "$item")" "$(jq -r .name <<< "$item")" "$(jq -r .value <<< "$item")"
+  done
+  save_state "$(jq -nc --arg t "$now" '{mode: "healthy", removed: [], online_checks: 0, changed_at: $t}')"
+  notify "🟢 自托管 runner 已恢复，已切回自托管" green \
+    "在线的 \`$RUNNER_LABEL\` runner：$online 个。
+已恢复变量：$(jq -r '.removed | map("\(.repo)/\(.name)") | join("、") | if . == "" then "无" else . end' <<< "$state")"
+}
+
+main "$@"

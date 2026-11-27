@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+# 用 tests/fake/gh 跑真实的 watchdog 脚本，不访问 GitHub 或飞书。
+# 用法：tests/test-watchdog
+set -uo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+watchdog="$here/../watchdog"
+VALUE='["self-hosted","ai-review"]'
+pass=0 fail=0
+
+check() { # 描述 条件命令...
+  local desc=$1; shift
+  if "$@"; then pass=$((pass + 1)); else fail=$((fail + 1)); echo "FAIL: $desc"; fi
+}
+
+runners() { # 在线 runner 数
+  local n=$1 i items='{"name":"old","status":"offline","labels":[{"name":"self-hosted"},{"name":"ai-review"}]}'
+  for ((i = 0; i < n; i++)); do
+    items="$items,{\"name\":\"r$i\",\"status\":\"online\",\"labels\":[{\"name\":\"self-hosted\"},{\"name\":\"ai-review\"}]}"
+  done
+  echo "{\"total_count\":0,\"runners\":[$items]}" > "$S/runners.json"
+}
+
+setup() {
+  root=$(mktemp -d "${TMPDIR:-/tmp}/watchdog-test-XXXXXX")
+  S=$root/state
+  mkdir -p "$root/bin" "$S/vars" "$S/runs/r1" "$S/jobs"
+  ln -s "$here/fake/gh" "$root/bin/gh"
+  : > "$root/log"
+  # r1 两个变量都在；r2 只有 CI_RUNS_ON。
+  printf '%s' "$VALUE" > "$S/vars/r1__CI_RUNS_ON"
+  printf '%s' "$VALUE" > "$S/vars/r1__AI_REVIEW_RUNS_ON"
+  printf '%s' "$VALUE" > "$S/vars/r2__CI_RUNS_ON"
+  # r1：101 卡在自托管排队；102 在 GitHub 托管 runner 排队；103 进行中但还有一个 job 卡在自托管。
+  echo '{"workflow_runs":[{"id":101},{"id":102}]}' > "$S/runs/r1/queued.json"
+  echo '{"workflow_runs":[{"id":103}]}' > "$S/runs/r1/in_progress.json"
+  echo '{"jobs":[{"status":"queued","labels":["self-hosted","ai-review"]}]}' > "$S/jobs/101.json"
+  echo '{"jobs":[{"status":"queued","labels":["ubuntu-24.04"]}]}' > "$S/jobs/102.json"
+  echo '{"jobs":[{"status":"completed","labels":["self-hosted","ai-review"]},{"status":"queued","labels":["self-hosted","ai-review"]}]}' > "$S/jobs/103.json"
+}
+
+state() { jq -r "$1" "$S/vars/wd__STATE"; }
+set_state() { printf '%s' "$1" > "$S/vars/wd__STATE"; }
+logged() { grep -qxF "$1" "$root/log"; }
+not_logged() { ! grep -qF "$1" "$root/log"; }
+has_var() { [ -e "$S/vars/$1" ] && [ "$(cat "$S/vars/$1")" = "$VALUE" ]; }
+no_var() { [ ! -e "$S/vars/$1" ]; }
+
+run() {
+  env -i PATH="$root/bin:$PATH" HOME="$root" GH_TOKEN=fake FAKE_STATE="$S" FAKE_LOG="$root/log" \
+    ORG=o REPOS="r1 r2" STATE_REPO=wd STATE_VAR=STATE RESAMPLE_SECONDS=0 RESTORE_AFTER=2 "$@" \
+    "$watchdog" > "$root/out" 2> "$root/err"
+}
+
+# 1. 健康且在线：不写任何东西。
+setup; runners 3
+run; rc=$?
+check "healthy+online exits 0" [ $rc -eq 0 ]
+check "healthy+online makes no writes" [ ! -s "$root/log" ]
+rm -rf "$root"
+
+# 2. 健康但离线：先存状态，再删变量，重跑卡住的 run。
+setup; runners 0
+run; rc=$?
+check "degrade exits 0" [ $rc -eq 0 ]
+check "degrade saves mode" [ "$(state .mode)" = degraded ]
+check "degrade records only existing vars" [ "$(state '.removed | map("\(.repo)/\(.name)") | join(",")')" = "r1/CI_RUNS_ON,r1/AI_REVIEW_RUNS_ON,r2/CI_RUNS_ON" ]
+check "degrade records original value" [ "$(state '.removed[0].value')" = "$VALUE" ]
+check "degrade deletes vars" no_var r1__CI_RUNS_ON
+check "degrade deletes all vars" no_var r2__CI_RUNS_ON
+check "state saved before first delete" [ "$(head -1 "$root/log")" = "POST repos/o/wd/actions/variables" ]
+check "stuck queued run force-cancelled" logged "POST repos/o/r1/actions/runs/101/force-cancel"
+check "stuck queued run rerun" logged "POST repos/o/r1/actions/runs/101/rerun-failed-jobs"
+check "in_progress run with stuck job rerun" logged "POST repos/o/r1/actions/runs/103/rerun-failed-jobs"
+check "hosted-runner run untouched" not_logged "runs/102/"
+check "no notify without token" grep -q "跳过通知" "$root/err"
+
+# 3. 降级后第一次在线：只计数，不恢复。
+: > "$root/log"; runners 2
+run; rc=$?
+check "first online check exits 0" [ $rc -eq 0 ]
+check "first online check counts" [ "$(state .online_checks)" = 1 ]
+check "first online check keeps degraded" [ "$(state .mode)" = degraded ]
+check "first online check restores nothing" no_var r1__CI_RUNS_ON
+
+# 4. 中途又离线：计数清零，不重复删变量（已经没有了）。
+: > "$root/log"; runners 0
+run; rc=$?
+check "flap offline exits 0" [ $rc -eq 0 ]
+check "flap offline resets count" [ "$(state .online_checks)" = 0 ]
+check "flap offline keeps removed list" [ "$(state '.removed | length')" = 3 ]
+check "flap offline does not delete again" not_logged "DELETE"
+
+# 5. 连续两次在线：恢复原值，回到 healthy。
+runners 1; run; run; rc=$?
+check "restore exits 0" [ $rc -eq 0 ]
+check "restore sets mode healthy" [ "$(state .mode)" = healthy ]
+check "restore clears removed list" [ "$(state '.removed | length')" = 0 ]
+check "restore r1 CI" has_var r1__CI_RUNS_ON
+check "restore r1 AI" has_var r1__AI_REVIEW_RUNS_ON
+check "restore r2 CI" has_var r2__CI_RUNS_ON
+check "restore does not add var that never existed" no_var r2__AI_REVIEW_RUNS_ON
+rm -rf "$root"
+
+# 6. disabled：什么都不做。
+setup; runners 0; set_state '{"mode":"disabled"}'
+run; rc=$?
+check "disabled exits 0" [ $rc -eq 0 ]
+check "disabled makes no writes" [ ! -s "$root/log" ]
+check "disabled keeps vars" has_var r1__CI_RUNS_ON
+rm -rf "$root"
+
+# 7. DRY_RUN：不写任何东西。
+setup; runners 0
+run DRY_RUN=true; rc=$?
+check "dry run exits 0" [ $rc -eq 0 ]
+check "dry run makes no writes" [ ! -s "$root/log" ]
+check "dry run prints planned delete" grep -q "DRY_RUN: gh api -X DELETE repos/o/r1/actions/variables/CI_RUNS_ON" "$root/err"
+rm -rf "$root"
+
+# 8. 状态保存失败：不删变量，非零退出。
+setup; runners 0
+run FAKE_FAIL='variables$'; rc=$?
+check "state save failure exits non-zero" [ $rc -ne 0 ]
+check "state save failure deletes nothing" not_logged "DELETE"
+check "state save failure keeps vars" has_var r1__CI_RUNS_ON
+rm -rf "$root"
+
+# 9. 只重跑失败 job 不可用时，整个重跑。
+setup; runners 0
+run FAKE_FAIL='rerun-failed-jobs$'; rc=$?
+check "rerun fallback exits 0" [ $rc -eq 0 ]
+check "rerun fallback uses full rerun" logged "POST repos/o/r1/actions/runs/101/rerun"
+rm -rf "$root"
+
+# 10. 查 runner 失败：不当作离线，非零退出。
+setup
+run; rc=$?
+check "runner query failure exits non-zero" [ $rc -ne 0 ]
+check "runner query failure changes nothing" [ ! -s "$root/log" ]
+rm -rf "$root"
+
+# 11. 删变量中途失败：状态已记下全部原值，非零退出，之后能完整恢复。
+setup; runners 0
+run FAKE_FAIL='DELETE repos/o/r2/'; rc=$?
+check "partial delete exits non-zero" [ $rc -ne 0 ]
+check "partial delete recorded all vars" [ "$(state '.removed | length')" = 3 ]
+runners 1; run; run
+check "partial delete restores r1" has_var r1__CI_RUNS_ON
+check "partial delete leaves r2 intact" has_var r2__CI_RUNS_ON
+rm -rf "$root"
+
+# 12. token 缺某个仓库的 Variables 权限：直接失败，不把 404 当成"未设置"。
+setup; runners 0
+run FAKE_FAIL='^GET repos/o/r2/actions/variables\?'; rc=$?
+check "missing variables permission exits non-zero" [ $rc -ne 0 ]
+check "missing variables permission changes nothing" [ ! -s "$root/log" ]
+check "missing variables permission keeps vars" has_var r1__CI_RUNS_ON
+rm -rf "$root"
+
+echo "passed=$pass failed=$fail"
+[ "$fail" -eq 0 ]

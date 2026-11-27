@@ -1,0 +1,50 @@
+name: Runner watchdog
+
+# 每 10 分钟检查一次自托管 ai-review runner，全部离线时把各仓库切到 GitHub 托管 runner，恢复后切回。
+# 只有定时与手动触发：PAT 只在这个 job 里使用，不响应任何 PR 事件，fork 拿不到 secret。
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 只打印计划中的写操作，不实际修改
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  # 每次运行重新启用本 workflow：公共仓库 60 天无提交时 GitHub 会自动停用定时任务。
+  actions: write
+
+concurrency:
+  group: runner-watchdog
+  cancel-in-progress: false
+
+jobs:
+  watchdog:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Keep schedule enabled
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/watchdog.yml/enable"
+
+      - name: Check runners
+        env:
+          GH_TOKEN: ${{ secrets.RUNNER_WATCHDOG_TOKEN }}
+          FEISHU_WEBHOOK_TOKEN: ${{ secrets.FEISHU_WEBHOOK_TOKEN }}
+          DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::未配置 secret RUNNER_WATCHDOG_TOKEN"
+            exit 1
+          fi
+          ./watchdog
