@@ -1,26 +1,23 @@
 #!/usr/bin/env bash
 # 测试用的假 gh：只实现 watchdog 用到的 `gh api` 路由，状态全在 $FAKE_STATE 目录里，不访问网络。
 # 每次写操作（非 GET）以 "METHOD path" 追加到 $FAKE_LOG。
-#   $FAKE_STATE/runners.json            orgs/*/actions/runners 的响应
-#   $FAKE_STATE/vars/<repo>__<name>     仓库变量的值
-#   $FAKE_STATE/runs/<repo>/<status>.json  actions/runs?status=<status> 的响应
-#   $FAKE_STATE/jobs/<run_id>.json      actions/runs/<id>/jobs 的响应
-#   FAKE_FAIL                           正则；匹配 "METHOD path" 的调用返回失败
+#   $FAKE_STATE/runners.json                 orgs/*/actions/runners 的响应
+#   $FAKE_STATE/repos.json                   orgs/*/repos 的响应（仓库数组）
+#   $FAKE_STATE/vars/<集合>__<name>          变量的完整 JSON；集合为 org 或仓库名
+#   $FAKE_STATE/vars/org__<name>.repos       selected 组织变量的仓库 id 数组
+#   $FAKE_STATE/runs/<repo>/<status>.json    actions/runs?status=<status> 的响应
+#   $FAKE_STATE/jobs/<run_id>.json           actions/runs/<id>/jobs 的响应
+#   FAKE_FAIL                                正则；匹配 "METHOD path" 的调用返回失败
 set -u
 [ "$1" = api ] || { echo "fake gh: only 'gh api' is supported" >&2; exit 2; }
 shift
-method=GET path='' name='' value=''
+method=GET path='' body=''
 while [ $# -gt 0 ]; do
   case "$1" in
   -X) method=$2; shift 2 ;;
   -H) shift 2 ;;
   --paginate) shift ;;
-  -f)
-    case "$2" in
-    name=*) name=${2#name=} ;;
-    value=*) value=${2#value=} ;;
-    esac
-    shift 2 ;;
+  --input) body=$(cat); shift 2 ;;
   *) path=$1; shift ;;
   esac
 done
@@ -32,22 +29,29 @@ if [ -n "${FAKE_FAIL:-}" ] && [[ $call =~ $FAKE_FAIL ]]; then
 fi
 notfound() { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
 
-case "$method $path" in
+# 变量所在集合：orgs/<o>/... → org，repos/<o>/<r>/... → <r>。
+coll() { case "$path" in orgs/*) echo org ;; *) cut -d/ -f3 <<< "$path" ;; esac; }
+
+case "$call" in
 "GET orgs/"*"/actions/runners"*) cat "$FAKE_STATE/runners.json" ;;
-"GET repos/"*"/actions/variables?"*) echo '{"total_count":0,"variables":[]}' ;;
-"POST repos/"*"/actions/variables")
-  repo=$(cut -d/ -f3 <<< "$path")
-  f="$FAKE_STATE/vars/${repo}__$name"
+"GET orgs/"*"/repos?"*) cat "$FAKE_STATE/repos.json" ;;
+"GET "*"/actions/variables?"*) echo '{"total_count":0,"variables":[]}' ;;
+"GET orgs/"*"/actions/variables/"*"/repositories"*)
+  name=$(cut -d/ -f5 <<< "$path")
+  jq '{repositories: map({id: .})}' "$FAKE_STATE/vars/org__$name.repos" ;;
+*"/actions/variables")
+  name=$(jq -r .name <<< "$body")
+  f="$FAKE_STATE/vars/$(coll)__$name"
   [ -e "$f" ] && { echo "gh: Conflict (HTTP 409)" >&2; exit 1; }
-  printf '%s' "$value" > "$f" ;;
-*" repos/"*"/actions/variables/"*)
-  repo=$(cut -d/ -f3 <<< "$path") var=${path##*/}
-  f="$FAKE_STATE/vars/${repo}__$var"
+  jq 'del(.selected_repository_ids)' <<< "$body" > "$f"
+  if jq -e .selected_repository_ids <<< "$body" > /dev/null; then jq .selected_repository_ids <<< "$body" > "$f.repos"; fi ;;
+*"/actions/variables/"*)
+  f="$FAKE_STATE/vars/$(coll)__${path##*/}"
   [ -e "$f" ] || notfound
   case "$method" in
-  GET) jq -n --arg n "$var" --rawfile v "$f" '{name: $n, value: $v}' ;;
-  PATCH) printf '%s' "$value" > "$f" ;;
-  DELETE) rm "$f" ;;
+  GET) cat "$f" ;;
+  PATCH) jq --argjson b "$body" '. + ($b | del(.selected_repository_ids))' "$f" > "$f.new" && mv "$f.new" "$f" ;;
+  DELETE) rm -f "$f" "$f.repos" ;;
   esac ;;
 "GET repos/"*"/actions/runs?status="*)
   repo=$(cut -d/ -f3 <<< "$path") status=${path#*status=} status=${status%%&*}

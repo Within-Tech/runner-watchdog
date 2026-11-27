@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # 自托管 runner 看门狗。每次运行检查一次带 $RUNNER_LABEL 标签的组织 runner：
-#   - 全部离线：记下各仓库 runs-on 变量的原值后删除（workflow 回退到 GitHub 托管 runner），
-#     并把仍排队等自托管 runner 的 job 取消后重跑。
-#   - 看门狗降级过、且连续 $RESTORE_AFTER 次检查在线：按记下的原值恢复变量。
-# 状态存在本仓库变量 $STATE_VAR（JSON）里；把其中 mode 设为 "disabled" 即暂停看门狗。
-# 依赖 gh、jq、curl；GH_TOKEN 需要：组织 Self-hosted runners 读，受管仓库与本仓库 Variables 读写、Actions 读写。
+#   - 全部离线：记下组织变量 $VARS 的值与可见范围后删除（workflow 回退到 GitHub 托管 runner），
+#     并把组织内仍排队等自托管 runner 的 job 取消后重跑。
+#   - 看门狗降级过、且连续 $RESTORE_AFTER 次检查在线：按记下的值与可见范围重建组织变量。
+# 状态存在 $STATE_REPO 的仓库变量 $STATE_VAR（JSON）里；把其中 mode 设为 "disabled" 即暂停看门狗。
+# 依赖 gh、jq、curl；GH_TOKEN 需要：组织 Self-hosted runners 读、Variables 读写；仓库 Actions 读写、
+# $STATE_REPO 的 Variables 读写。
 set -euo pipefail
 
 : "${GH_TOKEN:?需要 GH_TOKEN}"
 ORG=${ORG:-Within-Tech}
-REPOS=${REPOS:-plum_backend plum_admin plum_chat plum-billing}
 VARS=${VARS:-CI_RUNS_ON AI_REVIEW_RUNS_ON}
 RUNNER_LABEL=${RUNNER_LABEL:-ai-review}
 STATE_REPO=${STATE_REPO:-runner-watchdog}
@@ -28,20 +28,22 @@ log() { printf '%s\n' "$*" >&2; }
 
 api() { gh api -H "X-GitHub-Api-Version: 2022-11-28" "$@"; }
 
-# 写操作统一走这里；DRY_RUN=true 时只打印。
+# 写操作统一走这里：mutate METHOD PATH [JSON_BODY]；DRY_RUN=true 时只打印。
 mutate() {
   if [ "$DRY_RUN" = true ]; then
-    log "DRY_RUN: gh api $*"
+    log "DRY_RUN: $1 $2 ${3:-}"
+  elif [ -n "${3:-}" ]; then
+    printf '%s' "$3" | api -X "$1" "$2" --input - > /dev/null
   else
-    api "$@" > /dev/null
+    api -X "$1" "$2" > /dev/null
   fi
 }
 
-# 读仓库变量：找到时输出值并返回 0，不存在返回 3，其他错误返回 1。
-get_var() {
+# GET 一个变量：找到时输出变量 JSON 并返回 0，不存在返回 3，其他错误返回 1。
+get_json() {
   local out
-  if out=$(api "repos/$ORG/$1/actions/variables/$2" 2> "$tmp/err"); then
-    jq -r .value <<< "$out"
+  if out=$(api "$1" 2> "$tmp/err"); then
+    printf '%s\n' "$out"
     return 0
   fi
   grep -q 'HTTP 404' "$tmp/err" && return 3
@@ -49,18 +51,21 @@ get_var() {
   return 1
 }
 
-# 写仓库变量：已存在则更新，否则创建。
-put_var() {
+# 写变量：已存在则 PATCH，否则 POST 到集合路径。$1 集合路径，$2 变量名，$3 JSON body（含 name）。
+put_json() {
   local rc=0
-  get_var "$1" "$2" > /dev/null || rc=$?
+  get_json "$1/$2" > /dev/null || rc=$?
   case $rc in
-  0) mutate -X PATCH "repos/$ORG/$1/actions/variables/$2" -f name="$2" -f value="$3" ;;
-  3) mutate -X POST "repos/$ORG/$1/actions/variables" -f name="$2" -f value="$3" ;;
+  0) mutate PATCH "$1/$2" "$3" ;;
+  3) mutate POST "$1" "$3" ;;
   *) return 1 ;;
   esac
 }
 
-save_state() { put_var "$STATE_REPO" "$STATE_VAR" "$1"; }
+state_path="repos/$ORG/$STATE_REPO/actions/variables"
+org_path="orgs/$ORG/actions/variables"
+
+save_state() { put_json "$state_path" "$STATE_VAR" "$(jq -nc --arg n "$STATE_VAR" --arg v "$1" '{name: $n, value: $v}')"; }
 
 # 带 $RUNNER_LABEL 标签且在线的 runner 数（含忙碌的）。一次性 VM 留下的离线旧注册不计。
 online_count() {
@@ -87,11 +92,11 @@ notify() {
   echo "::warning::飞书通知发送失败: $resp"
 }
 
-# 取消并重跑仍在排队等自托管 runner 的 run，输出处理过的 "repo#run_id"。
+# 取消并重跑组织内仍在排队等自托管 runner 的 run，输出处理过的 "repo#run_id"。
 # 只看已排队的 job：它们的 runs-on 在排队时就已确定，删变量不影响；还没创建的 job 会读到新变量。
 rescue_stuck() {
   local repo status id stuck i
-  for repo in $REPOS; do
+  for repo in $(api --paginate "orgs/$ORG/repos?per_page=100" | jq -rs '.[][] | select(.archived | not) | .name'); do
     for status in queued in_progress; do
       for id in $(api "repos/$ORG/$repo/actions/runs?status=$status&per_page=100" | jq -r '.workflow_runs[].id'); do
         stuck=$(api "repos/$ORG/$repo/actions/runs/$id/jobs?filter=latest&per_page=100" |
@@ -100,7 +105,7 @@ rescue_stuck() {
         [ "$stuck" -gt 0 ] || continue
         log "重跑卡住的 run: $repo#$id"
         # 调用 reusable workflow 的 run 普通取消常取消不掉，直接 force-cancel。
-        mutate -X POST "repos/$ORG/$repo/actions/runs/$id/force-cancel" || { log "force-cancel 失败: $repo#$id"; continue; }
+        mutate POST "repos/$ORG/$repo/actions/runs/$id/force-cancel" || { log "force-cancel 失败: $repo#$id"; continue; }
         if [ "$DRY_RUN" != true ]; then
           for ((i = 0; i < CANCEL_WAIT_SECONDS; i += 5)); do
             [ "$(api "repos/$ORG/$repo/actions/runs/$id" | jq -r .status)" = completed ] && break
@@ -108,8 +113,8 @@ rescue_stuck() {
           done
         fi
         # 只重跑被取消的 job；不行（如 startup_failure）再整个重跑。
-        mutate -X POST "repos/$ORG/$repo/actions/runs/$id/rerun-failed-jobs" 2> /dev/null ||
-          mutate -X POST "repos/$ORG/$repo/actions/runs/$id/rerun" ||
+        mutate POST "repos/$ORG/$repo/actions/runs/$id/rerun-failed-jobs" 2> /dev/null ||
+          mutate POST "repos/$ORG/$repo/actions/runs/$id/rerun" ||
           { log "重跑失败: $repo#$id"; continue; }
         echo "$repo#$id"
       done
@@ -117,12 +122,23 @@ rescue_stuck() {
   done
 }
 
+# 读一个组织变量，输出可直接用于重建的 body（name、value、visibility，selected 时带仓库 id）。
+snapshot_org_var() {
+  local var ids='[]'
+  var=$(get_json "$org_path/$1") || return
+  if [ "$(jq -r .visibility <<< "$var")" = selected ]; then
+    ids=$(api --paginate "$org_path/$1/repositories?per_page=100" | jq -cs '[.[].repositories[].id]')
+  fi
+  jq -c --argjson ids "$ids" \
+    '{name, value, visibility} + (if .visibility == "selected" then {selected_repository_ids: $ids} else {} end)' <<< "$var"
+}
+
 main() {
-  local state rc=0 mode online removed rescued checks now
+  local state rc=0 mode online removed rescued checks now name body
   now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-  state=$(get_var "$STATE_REPO" "$STATE_VAR") || rc=$?
+  state=$(get_json "$state_path/$STATE_VAR") || rc=$?
   case $rc in
-  0) ;;
+  0) state=$(jq -r .value <<< "$state") ;;
   3) state='{"mode":"healthy","removed":[],"online_checks":0}' ;;
   *) log "读取看门狗状态失败"; return 1 ;;
   esac
@@ -131,11 +147,9 @@ main() {
     log "看门狗已暂停（$STATE_VAR.mode=disabled）"
     return 0
   fi
-  # 缺 Variables 权限时单个变量读到的也是 404，会被误当成"未设置"；先确认每个仓库都能列变量。
-  local repo
-  for repo in $REPOS $STATE_REPO; do
-    api "repos/$ORG/$repo/actions/variables?per_page=1" > /dev/null ||
-      { log "无法读取 $repo 的变量，检查 GH_TOKEN 的 Variables 权限"; return 1; }
+  # 缺 Variables 权限时单个变量读到的也是 404，会被误当成"未设置"；先确认两处都能列变量。
+  for body in "$org_path" "$state_path"; do
+    api "$body?per_page=1" > /dev/null || { log "无法列出 $body，检查 GH_TOKEN 的 Variables 权限"; return 1; }
   done
 
   online=$(online_count)
@@ -150,28 +164,25 @@ main() {
   if [ "$online" -eq 0 ]; then
     if [ "$mode" = healthy ]; then
       removed='[]'
-      local repo name value
-      for repo in $REPOS; do
-        for name in $VARS; do
-          rc=0
-          value=$(get_var "$repo" "$name") || rc=$?
-          case $rc in
-          0) removed=$(jq -c --arg r "$repo" --arg n "$name" --arg v "$value" '. + [{repo: $r, name: $n, value: $v}]' <<< "$removed") ;;
-          3) ;;
-          *) return 1 ;;
-          esac
-        done
+      for name in $VARS; do
+        rc=0
+        body=$(snapshot_org_var "$name") || rc=$?
+        case $rc in
+        0) removed=$(jq -c --argjson b "$body" '. + [$b]' <<< "$removed") ;;
+        3) ;;
+        *) return 1 ;;
+        esac
       done
       # 先落状态再删变量：删到一半失败时，下次仍按记录恢复，不会丢原值。
       save_state "$(jq -nc --argjson r "$removed" --arg t "$now" '{mode: "degraded", removed: $r, online_checks: 0, changed_at: $t}')"
-      jq -r '.[] | "\(.repo) \(.name)"' <<< "$removed" | while read -r repo name; do
-        log "删除变量 $repo/$name"
-        mutate -X DELETE "repos/$ORG/$repo/actions/variables/$name"
+      for name in $(jq -r '.[].name' <<< "$removed"); do
+        log "删除组织变量 $name"
+        mutate DELETE "$org_path/$name"
       done
       rescued=$(rescue_stuck)
       notify "🔴 自托管 runner 离线，已切到 GitHub 托管 runner" red \
         "带 \`$RUNNER_LABEL\` 标签的 runner 全部离线。
-已删除变量：$(jq -r 'map("\(.repo)/\(.name)") | join("、") | if . == "" then "无（本来就未设置）" else . end' <<< "$removed")
+已删除组织变量：$(jq -r 'map(.name) | join("、") | if . == "" then "无（本来就未设置）" else . end' <<< "$removed")
 已重跑排队中的 run：$(echo "$rescued" | grep -c . || true) 个
 恢复在线并连续 $RESTORE_AFTER 次检查正常后会自动加回。"
     else
@@ -189,14 +200,15 @@ main() {
     save_state "$(jq -c --argjson c "$checks" '.online_checks = $c' <<< "$state")"
     return 0
   fi
-  jq -c '.removed[]' <<< "$state" | while read -r item; do
-    log "恢复变量 $(jq -r '"\(.repo)/\(.name)"' <<< "$item")"
-    put_var "$(jq -r .repo <<< "$item")" "$(jq -r .name <<< "$item")" "$(jq -r .value <<< "$item")"
-  done
+  while read -r body; do
+    name=$(jq -r .name <<< "$body")
+    log "恢复组织变量 $name"
+    put_json "$org_path" "$name" "$body"
+  done < <(jq -c '.removed[]' <<< "$state")
   save_state "$(jq -nc --arg t "$now" '{mode: "healthy", removed: [], online_checks: 0, changed_at: $t}')"
   notify "🟢 自托管 runner 已恢复，已切回自托管" green \
     "在线的 \`$RUNNER_LABEL\` runner：$online 个。
-已恢复变量：$(jq -r '.removed | map("\(.repo)/\(.name)") | join("、") | if . == "" then "无" else . end' <<< "$state")"
+已恢复组织变量：$(jq -r '.removed | map(.name) | join("、") | if . == "" then "无" else . end' <<< "$state")"
 }
 
 main "$@"

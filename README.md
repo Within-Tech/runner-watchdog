@@ -6,7 +6,7 @@
 
 ## 工作方式
 
-各仓库 workflow 的 `runs-on` 由仓库变量决定，未设置时回退 `ubuntu-24.04`：
+各仓库 workflow 的 `runs-on` 读取**组织变量** `CI_RUNS_ON` / `AI_REVIEW_RUNS_ON`（visibility=private，所有私有仓库可见），未设置时回退 `ubuntu-24.04`。仓库级同名变量会覆盖组织变量，所以各仓库不要再单独配置：
 
 ```yaml
 runs-on: ${{ vars.CI_RUNS_ON && fromJSON(vars.CI_RUNS_ON) || 'ubuntu-24.04' }}
@@ -15,17 +15,17 @@ runs-on: ${{ vars.CI_RUNS_ON && fromJSON(vars.CI_RUNS_ON) || 'ubuntu-24.04' }}
 [`watchdog`](watchdog) 每次运行：
 
 1. 统计组织里带 `ai-review` 标签且在线的 runner（一次性 VM 留下的离线旧注册不算）。为 0 时隔 60 秒复查一次。
-2. **全部离线**：把受管仓库里的 `CI_RUNS_ON`、`AI_REVIEW_RUNS_ON` 的原值写进状态变量，再删除这些变量；然后对还在排队等自托管 runner 的 run 做 force-cancel 并重跑（已排队 job 的 runner 在排队时就已确定，删变量不会改变它们）。发飞书通知。
-3. **降级后恢复在线**：连续 2 次检查（约 20 分钟）都在线，按记录的原值把变量加回去，发飞书通知。只恢复看门狗自己删掉的变量。
+2. **全部离线**：把这两个组织变量的值和可见范围（selected 时含仓库列表）写进状态变量，再删除它们；然后扫描组织内所有未归档仓库，对还在排队等自托管 runner 的 run 做 force-cancel 并重跑（已排队 job 的 runner 在排队时就已确定，删变量不会改变它们）。发飞书通知。
+3. **降级后恢复在线**：连续 2 次检查（约 20 分钟）都在线，按记录原样重建组织变量，发飞书通知。只恢复看门狗自己删掉的变量。
 
-受管仓库默认是 `plum_backend plum_admin plum_chat plum-billing`，可以用环境变量 `REPOS`、`VARS`、`RUNNER_LABEL`、`RESTORE_AFTER` 等覆盖，见脚本开头。
+可以用环境变量 `VARS`、`RUNNER_LABEL`、`RESTORE_AFTER` 等覆盖默认值，见脚本开头。
 
 ## 状态与手动控制
 
 状态存在本仓库的变量 `RUNNER_WATCHDOG_STATE`（JSON），首次运行自动创建：
 
 ```json
-{"mode":"healthy|degraded|disabled","removed":[{"repo":"...","name":"...","value":"..."}],"online_checks":0,"changed_at":"..."}
+{"mode":"healthy|degraded|disabled","removed":[{"name":"...","value":"...","visibility":"private"}],"online_checks":0,"changed_at":"..."}
 ```
 
 - **暂停看门狗**（例如有意让各仓库长期走托管 runner）：把 `mode` 改成 `disabled`。改回 `healthy` 即恢复。
@@ -37,7 +37,7 @@ runs-on: ${{ vars.CI_RUNS_ON && fromJSON(vars.CI_RUNS_ON) || 'ubuntu-24.04' }}
 
 | Secret | 说明 |
 |---|---|
-| `RUNNER_WATCHDOG_TOKEN` | Fine-grained PAT，资源所有者 `Within-Tech`。组织权限：Self-hosted runners 读。仓库（受管的 4 个 + 本仓库）权限：Variables 读写、Actions 读写 |
+| `RUNNER_WATCHDOG_TOKEN` | Fine-grained PAT，资源所有者 `Within-Tech`，All repositories。组织权限：Self-hosted runners 读、Variables 读写。仓库权限：Actions 读写、Variables 读写（本仓库存状态） |
 | `FEISHU_WEBHOOK_TOKEN` | 飞书机器人 webhook token，可选；不配置则不发通知 |
 
 公共仓库 60 天没有提交时，GitHub 会自动停用定时任务；workflow 每次运行都会用 `GITHUB_TOKEN` 重新启用自己。
