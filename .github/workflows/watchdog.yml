@@ -1,6 +1,6 @@
 name: Runner watchdog
 
-# 每 10 分钟检查一次自托管 ai-review runner，全部离线时把各仓库切到 GitHub 托管 runner，恢复后切回。
+# 每 10 分钟检查一次各组自托管 runner（见 matrix），某组全部离线时把用它的仓库切到 GitHub 托管 runner，恢复后切回。
 # 只有定时与手动触发：PAT 只在这个 job 里使用，不响应任何 PR 事件，fork 拿不到 secret。
 on:
   schedule:
@@ -23,6 +23,20 @@ concurrency:
 
 jobs:
   watchdog:
+    # 每组 runner 各自判断在线、各自记状态，互不影响：
+    #   ai-review：Mac mini 上的 Linux VM，后端等仓库的 CI / AI Review。
+    #   ios-host：Mac mini 宿主机（macOS），iOS / Android 的 CI 与 TestFlight。
+    name: watchdog (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: ai-review
+            vars: CI_RUNS_ON AI_REVIEW_RUNS_ON
+            state_var: RUNNER_WATCHDOG_STATE
+          - label: ios-host
+            vars: MOBILE_RUNS_ON
+            state_var: RUNNER_WATCHDOG_STATE_MOBILE
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -42,6 +56,9 @@ jobs:
           FEISHU_WEBHOOK_TOKEN: ${{ secrets.FEISHU_WEBHOOK_TOKEN }}
           DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RUNNER_LABEL: ${{ matrix.label }}
+          VARS: ${{ matrix.vars }}
+          STATE_VAR: ${{ matrix.state_var }}
         run: |
           if [ -z "$GH_TOKEN" ]; then
             echo "::error::未配置 secret RUNNER_WATCHDOG_TOKEN"
