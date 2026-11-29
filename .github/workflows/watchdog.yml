@@ -25,7 +25,8 @@ jobs:
   watchdog:
     # 每组 runner 各自判断在线、各自记状态，互不影响：
     #   ai-review：Mac mini 上的 Linux VM，后端等仓库的 CI / AI Review。
-    #   ios-host：Mac mini 宿主机（macOS），iOS / Android 的 CI 与 TestFlight。
+    #   ios-host：Mac mini 宿主机（macOS）上的 iOS 槽位，iOS 的 CI 与 TestFlight。
+    #   android-host：Mac mini 宿主机（macOS）上的 Android 槽位，Android 的 CI。
     name: watchdog (${{ matrix.label }})
     strategy:
       fail-fast: false
@@ -37,6 +38,9 @@ jobs:
           - label: ios-host
             vars: MOBILE_RUNS_ON
             state_var: RUNNER_WATCHDOG_STATE_MOBILE
+          - label: android-host
+            vars: ANDROID_RUNS_ON
+            state_var: RUNNER_WATCHDOG_STATE_ANDROID
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
