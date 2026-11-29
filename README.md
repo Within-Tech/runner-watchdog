@@ -5,7 +5,7 @@
 | 标签 | runner | 管理的组织变量 | 回退 | 状态变量 |
 |---|---|---|---|---|
 | `ai-review` | Mac mini 上的一次性 Linux VM（arm64） | `CI_RUNS_ON`、`AI_REVIEW_RUNS_ON` | `ubuntu-24.04` | `RUNNER_WATCHDOG_STATE` |
-| `ios-host` | Mac mini 宿主机（macOS，runner 组 `ios_host`） | `MOBILE_RUNS_ON`（plum_ios / plum_android 的 CI 与 TestFlight） | iOS `xcode-27`，Android `ubuntu-24.04` | `RUNNER_WATCHDOG_STATE_MOBILE` |
+| `ios-host` | Mac mini 宿主机（macOS，runner 组 `ios_host`） | `MOBILE_RUNS_ON`（plum_ios / plum_android 的 CI 与 TestFlight） | iOS CI 跳过、iOS TestFlight `xcode-27`，Android `ubuntu-24.04` | `RUNNER_WATCHDOG_STATE_MOBILE` |
 
 放在公共仓库是为了让每 10 分钟一次的定时任务不消耗私有仓库的 Actions 分钟。运行日志是公开的；凭证只在仓库 secret 里。
 
