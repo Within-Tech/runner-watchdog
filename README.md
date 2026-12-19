@@ -37,7 +37,7 @@ runs-on: ${{ vars.CI_RUNS_ON && fromJSON(vars.CI_RUNS_ON) || 'ubuntu-24.04' }}
 ## 查看与控制
 
 ```bash
-curl -H "Authorization: Bearer $HEARTBEAT_TOKEN" https://runner-watchdog.<subdomain>.workers.dev/status
+curl -H "Authorization: Bearer $HEARTBEAT_TOKEN" https://runner-watchdog.within-tech-homepage-deployment.workers.dev/status
 npx wrangler tail runner-watchdog     # 每分钟一行 JSON 日志
 ```
 
@@ -63,7 +63,7 @@ Mac mini 上安装探测：
 
 ```bash
 cp mac-mini/probe.sh ~/.config/plum-runner/probe.sh
-echo https://runner-watchdog.<subdomain>.workers.dev > ~/.config/plum-runner/watchdog-url
+echo https://runner-watchdog.within-tech-homepage-deployment.workers.dev > ~/.config/plum-runner/watchdog-url
 cp mac-mini/tech.within.runner-watchdog.probe.plist ~/Library/LaunchAgents/
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/tech.within.runner-watchdog.probe.plist
 ```
