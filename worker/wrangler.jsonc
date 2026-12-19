@@ -14,7 +14,7 @@
   "vars": {
     "ORG": "Within-Tech",
     // "true" 时只记录计划中的写操作，不改 GitHub。
-    "DRY_RUN": "true",
+    "DRY_RUN": "false",
     // 暂停的组，逗号分隔：ai-review、ios-host、android-host。
     "PAUSED": ""
   },
