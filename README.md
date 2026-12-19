@@ -1,56 +1,75 @@
 # runner-watchdog
 
-办公室 Mac mini 上的自托管 runner 掉线时，自动把用它的 workflow 切到 GitHub 托管 runner；恢复后切回。按 runner 标签分组，每组各自检查、各自记状态（[`watchdog.yml`](.github/workflows/watchdog.yml) 的 matrix）：
+决定 Within-Tech 各仓库的 job 用办公室 Mac mini 上的自托管 runner 还是 GitHub 托管 runner。运行在 Cloudflare Worker 上，
+每分钟检查一次，**只改组织变量**，是这些变量唯一的写入方。
 
-| 标签 | runner | 管理的组织变量 | 回退 | 状态变量 |
-|---|---|---|---|---|
-| `ai-review` | Mac mini 上的一次性 Linux VM（arm64） | `CI_RUNS_ON`、`AI_REVIEW_RUNS_ON` | `ubuntu-24.04` | `RUNNER_WATCHDOG_STATE` |
-| `ios-host` | Mac mini 宿主机上的 iOS 槽位（macOS，runner 组 `ios_host`） | `MOBILE_RUNS_ON`（plum_ios 的 CI 与 TestFlight） | iOS CI 跳过、iOS TestFlight `xcode-27` | `RUNNER_WATCHDOG_STATE_MOBILE` |
-| `android-host` | Mac mini 宿主机上的 Android 槽位（macOS，runner 组 `ios_host`） | `ANDROID_RUNS_ON`（plum_android 的 CI，变量只对 plum_android 可见） | `ubuntu-24.04` | `RUNNER_WATCHDOG_STATE_ANDROID` |
+| 组 | runner | 组织变量 | 用自托管的条件 |
+|---|---|---|---|
+| `ai-review` | Mac mini 上 6 个一次性 Linux VM 槽位 | `CI_RUNS_ON` | 在线、网络探测正常、空闲槽位 ≥ 1 |
+| | | `AI_REVIEW_RUNS_ON` | 同上，空闲槽位 ≥ 2（Claude 与 Codex 同时跑） |
+| `ios-host` | Mac mini 宿主机 iOS 槽位 | `MOBILE_RUNS_ON` | 在线 |
+| `android-host` | Mac mini 宿主机 Android 槽位 | `ANDROID_RUNS_ON` | 在线 |
 
-放在公共仓库是为了让每 10 分钟一次的定时任务不消耗私有仓库的 Actions 分钟。运行日志是公开的；凭证只在仓库 secret 里。
-
-## 工作方式
-
-各仓库 workflow 的 `runs-on` 读取上表的**组织变量**（visibility=private，所有私有仓库可见），未设置时回退托管 runner。仓库级同名变量会覆盖组织变量，所以各仓库不要再单独配置：
+各仓库 workflow 的 `runs-on` 读组织变量，变量不存在时用托管 runner：
 
 ```yaml
 runs-on: ${{ vars.CI_RUNS_ON && fromJSON(vars.CI_RUNS_ON) || 'ubuntu-24.04' }}
 ```
 
-[`watchdog`](watchdog) 每次运行：
+仓库级同名变量会覆盖组织变量，各仓库**不要**再单独设置。
 
-1. 统计组织里带该组标签且在线的 runner（一次性 VM 留下的离线旧注册不算）。为 0 时隔 60 秒复查一次。
-2. **全部离线**：把该组的组织变量的值和可见范围（selected 时含仓库列表）写进状态变量，再删除它们；然后扫描组织内所有未归档仓库，对还在排队等自托管 runner 的 run 做 force-cancel 并重跑（已排队 job 的 runner 在排队时就已确定，删变量不会改变它们）。发飞书通知。
-3. **降级后恢复在线**：连续 2 次检查（约 20 分钟）都在线，按记录原样重建组织变量，发飞书通知。只恢复看门狗自己删掉的变量。
+## 工作方式
 
-可以用环境变量 `VARS`、`RUNNER_LABEL`、`RESTORE_AFTER` 等覆盖默认值，见脚本开头。
+- **切到托管**：记下变量的值与可见范围（selected 时含仓库列表）后删除；**切回**：按记录原样重建。只恢复自己删掉的变量。
+- **空闲槽位** = 槽位数 − 忙碌的 runner 数。槽位切换频繁，不发通知。
+- **离线**：连续 2 次（约 2 分钟）没有在线 runner 判离线，连续 3 次在线后切回。离线期间还会扫描该组用到的仓库，
+  把仍在排队等自托管 runner 的 run force-cancel 后重跑（已排队 job 的 runner 在排队时就已确定，删变量不影响它们）。
+  请求预算不够时保留进度，下一分钟继续。
+- **网络**：Mac mini 上的 [`probe.sh`](mac-mini/probe.sh) 每分钟经本机代理从 GitHub 下载 512 KB，把结果 POST 到 Worker。
+  最近 3 次有 2 次失败或低于 200 KB/s 判网络变差，之后连续 5 次正常才恢复；超过 5 分钟收不到心跳也按网络不可用处理。
+  只约束 `ai-review` 组。
+- 离线、恢复、网络变差与恢复时发飞书通知（配置了 `FEISHU_WEBHOOK_TOKEN` 时）。
+- 单步失败仍由各仓库 workflow 的托管回退兜底（例如 plum_chat 的 `ci.yml` 与 AI Review）。
 
-## 状态与手动控制
+决策逻辑在 [`worker/src/decide.js`](worker/src/decide.js)（纯函数），每分钟的流程在 [`worker/src/tick.js`](worker/src/tick.js)，
+状态存在单个 Durable Object 里。
 
-状态存在本仓库的变量（每组一个，见上表；JSON），首次运行自动创建：
+## 查看与控制
 
-```json
-{"mode":"healthy|degraded|disabled","removed":[{"name":"...","value":"...","visibility":"private"}],"online_checks":0,"changed_at":"..."}
+```bash
+curl -H "Authorization: Bearer $HEARTBEAT_TOKEN" https://runner-watchdog.<subdomain>.workers.dev/status
+npx wrangler tail runner-watchdog     # 每分钟一行 JSON 日志
 ```
 
-- **暂停看门狗**（例如有意让各仓库长期走托管 runner）：把对应组状态变量的 `mode` 改成 `disabled`。改回 `healthy` 即恢复。
-- **试运行**：Actions → Runner watchdog → Run workflow，勾选 `dry_run`，只打印计划中的写操作。
+- **暂停某组**：`worker/wrangler.jsonc` 的 `PAUSED` 写组名（逗号分隔）后重新部署。
+- **试运行**：`DRY_RUN` 设为 `"true"` 部署，只记录计划中的写操作；试运行的状态与正式状态分开存放。
 
-## 配置
+## 部署
 
-仓库 secret：
+```bash
+cd worker
+npm ci
+npm test
+CLOUDFLARE_API_TOKEN=... CLOUDFLARE_ACCOUNT_ID=... npx wrangler deploy
+```
 
 | Secret | 说明 |
 |---|---|
-| `RUNNER_WATCHDOG_TOKEN` | Fine-grained PAT，资源所有者 `Within-Tech`，All repositories。组织权限：Self-hosted runners 读、Variables 读写。仓库权限：Actions 读写、Variables 读写（本仓库存状态） |
-| `FEISHU_WEBHOOK_TOKEN` | 飞书机器人 webhook token，可选；不配置则不发通知 |
+| `GITHUB_TOKEN` | Fine-grained PAT，资源所有者 `Within-Tech`，All repositories。组织权限：Self-hosted runners 读、Variables 读写；仓库权限：Actions 读写（排队救援） |
+| `HEARTBEAT_TOKEN` | 随机串，Mac mini 上报心跳与查看状态用；Mac mini 上存于 `~/.config/plum-runner/watchdog-token` |
+| `FEISHU_WEBHOOK_TOKEN` | 飞书机器人 webhook token，可选 |
 
-公共仓库 60 天没有提交时，GitHub 会自动停用定时任务；workflow 每次运行都会用 `GITHUB_TOKEN` 重新启用自己。
-
-## 测试
+Mac mini 上安装探测：
 
 ```bash
-tests/test-watchdog   # 用 tests/fake/gh 模拟 GitHub API，不访问网络
-shellcheck watchdog tests/test-watchdog tests/fake/gh
+cp mac-mini/probe.sh ~/.config/plum-runner/probe.sh
+echo https://runner-watchdog.<subdomain>.workers.dev > ~/.config/plum-runner/watchdog-url
+cp mac-mini/tech.within.runner-watchdog.probe.plist ~/Library/LaunchAgents/
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/tech.within.runner-watchdog.probe.plist
 ```
+
+## 历史
+
+2026-12 之前由两部分组成：本仓库 GitHub Actions 定时任务（每 10 分钟，只看是否在线，改组织变量）与 Mac mini 上的
+`router.sh`（每 15 秒按空闲槽位改 5 个仓库的仓库级变量）。仓库变量覆盖组织变量，导致 Mac mini 整机离线时看门狗对这些仓库不起作用，
+因此合并为这一个 Worker。

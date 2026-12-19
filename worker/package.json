@@ -1,0 +1,12 @@
+{
+  "name": "runner-watchdog-worker",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test --test-concurrency=1 test/*.test.js",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "4.176.0"
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "runner-watchdog",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  // 每分钟检查一次（Cloudflare cron 的最短间隔）。
+  "triggers": { "crons": ["* * * * *"] },
+  "durable_objects": {
+    "bindings": [{ "name": "CONTROLLER", "class_name": "Controller" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Controller"] }],
+  // 部署时以这里为准：在 Dashboard 上改的值会被下次部署覆盖。
+  "vars": {
+    "ORG": "Within-Tech",
+    // "true" 时只记录计划中的写操作，不改 GitHub。
+    "DRY_RUN": "true",
+    // 暂停的组，逗号分隔：ai-review、ios-host、android-host。
+    "PAUSED": ""
+  },
+  // Secrets（wrangler secret put）：GITHUB_TOKEN、HEARTBEAT_TOKEN，可选 FEISHU_WEBHOOK_TOKEN。
+  "observability": { "enabled": true }
+}
