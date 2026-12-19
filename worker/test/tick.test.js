@@ -18,6 +18,7 @@ function fakeGitHub() {
     runs: {}, // repo -> [{id, status, jobs:[{status, labels}]}]
     calls: [],
     feishu: [],
+    fail: {}, // "METHOD path" -> 剩余失败次数，模拟 GitHub 偶发 5xx
   };
   gh.setRunners = (label, online, busy = 0) => {
     gh.runners = gh.runners.filter((r) => !r.labels.some((l) => l.name === label));
@@ -34,7 +35,12 @@ function fakeGitHub() {
     }
     const path = url.replace("https://api.github.com/", "");
     const body = init.body ? JSON.parse(init.body) : undefined;
-    if (method !== "GET") gh.calls.push(`${method} ${path.replace(/^(orgs|repos)\/Within-Tech\//, "")}`);
+    const short = `${method} ${path.replace(/^(orgs|repos)\/Within-Tech\//, "")}`;
+    if (gh.fail[short] > 0) {
+      gh.fail[short] -= 1;
+      return json(502, { message: "bad gateway" });
+    }
+    if (method !== "GET") gh.calls.push(short);
     let m;
     if (path.startsWith("orgs/Within-Tech/actions/runners")) return json(200, { runners: gh.runners });
     if (method === "GET" && path.startsWith("orgs/Within-Tech/actions/variables?"))
@@ -200,4 +206,29 @@ test("排队救援超出预算时保留进度，下一轮继续", async () => {
   for (let i = 0; i < 6; i += 1) await tick();
   const cancelled = gh.calls.filter((c) => c.endsWith("force-cancel")).length;
   assert.equal(cancelled, ai[0].repos.length * 3);
+});
+
+test("删除失败时下一轮重试，不会误以为已切到托管", async () => {
+  const { gh, tick } = setup();
+  gh.setRunners("ai-review", 6, 5);
+  gh.fail["DELETE actions/variables/AI_REVIEW_RUNS_ON"] = 1;
+  await tick();
+  assert.ok(gh.vars.AI_REVIEW_RUNS_ON, "第一次删除失败，变量仍在");
+  await tick();
+  assert.equal(gh.vars.AI_REVIEW_RUNS_ON, undefined);
+  gh.setRunners("ai-review", 6, 0);
+  await tick();
+  assert.equal(gh.vars.AI_REVIEW_RUNS_ON.value, SELF);
+});
+
+test("一组出错不影响其他组", async () => {
+  const { gh, tick, logs } = setup([...GROUPS.filter((g) => g.key === "ios-host"), ...ai]);
+  gh.vars.MOBILE_RUNS_ON = { name: "MOBILE_RUNS_ON", value: '["self-hosted","ios-host"]', visibility: "private" };
+  gh.setRunners("ios-host", 0);
+  gh.setRunners("ai-review", 6, 6);
+  gh.fail["DELETE actions/variables/MOBILE_RUNS_ON"] = 5;
+  await tick();
+  await tick(); // ios-host 判离线，删除失败
+  assert.ok(logs.some((l) => l.includes('"group":"ios-host","error"')));
+  assert.equal(gh.vars.CI_RUNS_ON, undefined, "ai-review 照常切换");
 });

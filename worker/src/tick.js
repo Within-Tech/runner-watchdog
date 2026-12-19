@@ -28,48 +28,65 @@ export async function runTick({ env, storage, fetchImpl = fetch, now = Date.now(
       log(JSON.stringify({ group: group.key, paused: true }));
       continue;
     }
-    const prev = all[group.key] ?? {};
-    const obs = countRunners(runners, group.label);
-    const { state, desired, events, free } = evaluateGroup(group, prev, obs, net);
-    state.removed = { ...(prev.removed ?? {}) };
-    state.rescue = prev.rescue;
-    const save = async () => {
-      all[group.key] = state;
-      await storage.put(key, all);
-    };
-
-    const changes = [];
-    for (const v of group.vars) {
-      const { target, reason } = desired[v.name];
-      if (target === "hosted" && !state.removed[v.name]) {
-        const snapshot = await gh.snapshotVar(v.name);
-        if (!snapshot) continue; // 本来就没设置，已经走托管
-        // 先落状态再删：删除失败时下一轮仍按记录处理，不会丢原值。
-        state.removed[v.name] = snapshot;
-        await save();
-        await gh.deleteVar(v.name);
-        changes.push(`${v.name} → 托管（${reason}）`);
-      } else if (target === "self" && state.removed[v.name]) {
-        await gh.restoreVar(state.removed[v.name]);
-        delete state.removed[v.name];
-        await save();
-        changes.push(`${v.name} → 自托管`);
-      }
+    // 一组出错只影响这一组，其余组照常处理；未完成的切换下一分钟重试。
+    try {
+      notes.push(...(await runGroup({ group, all, key, storage, runners, net, gh, now, log, dry })));
+    } catch (e) {
+      log(JSON.stringify({ group: group.key, error: String(e?.message ?? e) }));
     }
-
-    if (state.offline) {
-      state.rescue = await rescue(gh, group, state.rescue, now, log);
-    } else {
-      state.rescue = undefined;
-    }
-    await save();
-    log(JSON.stringify({ group: group.key, ...obs, free, net: net.healthy, offline: state.offline, changes, dry }));
-
-    for (const e of events) notes.push(describe(group, e, changes, state.rescue));
   }
 
   for (const n of notes) await notify(env, n, { dry, fetchImpl, log });
   return { used: gh.used() };
+}
+
+async function runGroup({ group, all, key, storage, runners, net, gh, now, log, dry }) {
+  const prev = all[group.key] ?? {};
+  const obs = countRunners(runners, group.label);
+  const { state, desired, events, free } = evaluateGroup(group, prev, obs, net);
+  // removed：删除前记下的原值，用于原样重建；deleted：删除已成功。分开记录，删除失败时下一轮会重试，
+  // 不会因为「已记下原值」就误以为已经切到托管。
+  state.removed = { ...(prev.removed ?? {}) };
+  state.deleted = { ...(prev.deleted ?? {}) };
+  state.rescue = prev.rescue;
+  const save = async () => {
+    all[group.key] = state;
+    await storage.put(key, all);
+  };
+
+  const changes = [];
+  for (const v of group.vars) {
+    const { target, reason } = desired[v.name];
+    if (target === "hosted") {
+      if (!state.removed[v.name]) {
+        const snapshot = await gh.snapshotVar(v.name);
+        if (!snapshot) continue; // 本来就没设置，已经走托管
+        state.removed[v.name] = snapshot;
+        await save();
+      }
+      if (!state.deleted[v.name]) {
+        await gh.deleteVar(v.name);
+        state.deleted[v.name] = true;
+        await save();
+        changes.push(`${v.name} → 托管（${reason}）`);
+      }
+    } else if (state.removed[v.name]) {
+      await gh.restoreVar(state.removed[v.name]);
+      delete state.removed[v.name];
+      delete state.deleted[v.name];
+      await save();
+      changes.push(`${v.name} → 自托管`);
+    }
+  }
+
+  if (state.offline) {
+    state.rescue = await rescue(gh, group, state.rescue, now, log);
+  } else {
+    state.rescue = undefined;
+  }
+  await save();
+  log(JSON.stringify({ group: group.key, ...obs, free, net: net.healthy, offline: state.offline, changes, dry }));
+  return events.map((e) => describe(group, e, changes, state.rescue));
 }
 
 // 取消并重跑仍在排队等这组自托管 runner 的 run。已排队 job 的 runner 在排队时就已确定，删变量不影响它们。
