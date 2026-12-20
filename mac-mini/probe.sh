@@ -8,6 +8,9 @@ set -uo pipefail
 export PATH="/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
 
 conf=$HOME/.config/plum-runner
+# launchd 把本脚本的输出追加到这里（见 plist）；每次运行写一行结果，超过 1 MB（约一周）轮转，只留一份旧的。
+log=$HOME/Library/Logs/plum-runner/probe.log
+if [[ -f $log ]] && (( $(wc -c < "$log") > 1048576 )); then mv -f "$log" "$log.1"; fi
 url=$(cat "$conf/watchdog-url")
 token=$(cat "$conf/watchdog-token")
 # GitHub release 资产，与 actions/setup-node 下载 Node 走同一组域名（github.com → release-assets.githubusercontent.com）。
@@ -36,7 +39,12 @@ else
   ok=true
 fi
 
-curl -sS --max-time 10 -o /dev/null -X POST "$url/heartbeat" \
+heartbeat=ok
+hb_out=$(curl -sS --max-time 10 -o /dev/null -X POST "$url/heartbeat" \
   -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
-  --data "{\"ok\":$ok,\"bytes\":$bytes,\"seconds\":$seconds,\"error\":\"$error\"}" ||
-  echo "$(date '+%F %T') 心跳上报失败" >&2
+  --data "{\"ok\":$ok,\"bytes\":$bytes,\"seconds\":$seconds,\"error\":\"$error\"}" 2>&1) ||
+  heartbeat="失败（$(head -n1 <<< "$hb_out" | cut -c1-150)）"
+
+# 一行记录探测与上报结果，心跳中断时据此区分是 GitHub 也连不上（代理断了）还是只有 Worker 连不上。
+kbps=$(awk -v b="$bytes" -v s="$seconds" 'BEGIN { printf "%d", b / s / 1024 }')
+echo "$(date '+%F %T') ok=$ok http=${code:-none} ttfb=$(printf %.2f "$ttfb")s transfer=${seconds}s ${kbps}KB/s heartbeat=$heartbeat${error:+ error=$error}"
