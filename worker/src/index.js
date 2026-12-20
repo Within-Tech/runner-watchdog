@@ -1,5 +1,6 @@
 // runner-watchdog Worker 入口。
-//   定时触发（每分钟）：Controller.tick()，按 runner 在线、空闲槽位与 Mac mini 网络决定组织变量。
+//   定时触发：cron 每分钟一次（Cloudflare 的最短间隔），每次在第 0、15、30、45 秒各调用一次
+//   Controller.tick()，按 runner 在线、空闲槽位与 Mac mini 网络决定组织变量。
 //   POST /heartbeat：Mac mini 上报到 GitHub 的探测结果。
 //   GET  /status：查看当前状态。
 // 两个 HTTP 接口都要 Authorization: Bearer <HEARTBEAT_TOKEN>。
@@ -44,6 +45,9 @@ export class Controller extends DurableObject {
   }
 }
 
+// 每分钟检查几次。改这里即可调整间隔；离线判断按时长计，不受影响。
+const TICKS_PER_MINUTE = 4;
+
 const controller = (env) => env.CONTROLLER.get(env.CONTROLLER.idFromName("controller"));
 
 function authorized(request, token) {
@@ -63,7 +67,14 @@ function parseSample(body) {
 
 export default {
   async scheduled(_event, env, ctx) {
-    ctx.waitUntil(controller(env).tick());
+    ctx.waitUntil(
+      (async () => {
+        for (let i = 0; i < TICKS_PER_MINUTE; i += 1) {
+          if (i > 0) await scheduler.wait(60000 / TICKS_PER_MINUTE);
+          await controller(env).tick();
+        }
+      })(),
+    );
   },
 
   async fetch(request, env) {

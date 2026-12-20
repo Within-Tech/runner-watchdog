@@ -1,4 +1,4 @@
-// 每分钟一次的检查：读 runner 与网络状态，按组决定组织变量指向自托管还是托管，离线时救援排队中的 run。
+// 每 15 秒一次的检查：读 runner 与网络状态，按组决定组织变量指向自托管还是托管，离线时救援排队中的 run。
 // 与运行环境无关（存储与 fetch 由调用方传入），测试直接调用。
 
 import { GROUPS, countRunners, evaluateGroup, networkHealth } from "./decide.js";
@@ -43,7 +43,7 @@ export async function runTick({ env, storage, fetchImpl = fetch, now = Date.now(
 async function runGroup({ group, all, key, storage, runners, net, gh, now, log, dry }) {
   const prev = all[group.key] ?? {};
   const obs = countRunners(runners, group.label);
-  const { state, desired, events, free } = evaluateGroup(group, prev, obs, net);
+  const { state, desired, events, free } = evaluateGroup(group, prev, obs, net, now);
   // removed：删除前记下的原值，用于原样重建；deleted：删除已成功。分开记录，删除失败时下一轮会重试，
   // 不会因为「已记下原值」就误以为已经切到托管。
   state.removed = { ...(prev.removed ?? {}) };

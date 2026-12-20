@@ -1,7 +1,8 @@
 # runner-watchdog
 
 决定 Within-Tech 各仓库的 job 用办公室 Mac mini 上的自托管 runner 还是 GitHub 托管 runner。运行在 Cloudflare Worker 上，
-每分钟检查一次，**只改组织变量**，是这些变量唯一的写入方。
+每 15 秒检查一次（cron 每分钟触发，每次在第 0、15、30、45 秒各检查一次，见 `worker/src/index.js` 的 `TICKS_PER_MINUTE`），
+**只改组织变量**，是这些变量唯一的写入方。
 
 | 组 | runner | 组织变量 | 用自托管的条件 |
 |---|---|---|---|
@@ -22,9 +23,9 @@ runs-on: ${{ vars.CI_RUNS_ON && fromJSON(vars.CI_RUNS_ON) || 'ubuntu-24.04' }}
 
 - **切到托管**：记下变量的值与可见范围（selected 时含仓库列表）后删除；**切回**：按记录原样重建。只恢复自己删掉的变量。
 - **空闲槽位** = 槽位数 − 忙碌的 runner 数。槽位切换频繁，不发通知。
-- **离线**：连续 2 次（约 2 分钟）没有在线 runner 判离线，连续 3 次在线后切回。离线期间还会扫描该组用到的仓库，
+- **离线**：连续 60 秒没有在线 runner 判离线，连续在线 2 分钟后切回（按时长计，与检查间隔无关）。离线期间还会扫描该组用到的仓库，
   把仍在排队等自托管 runner 的 run force-cancel 后重跑（已排队 job 的 runner 在排队时就已确定，删变量不影响它们）。
-  请求预算不够时保留进度，下一分钟继续。
+  请求预算不够时保留进度，下一轮继续。
 - **网络**：Mac mini 上的 [`probe.sh`](mac-mini/probe.sh) 每分钟经本机代理从 GitHub 下载 512 KB，把结果 POST 到 Worker。
   最近 3 次有 2 次失败或低于 100 KB/s 判网络变差，之后连续 5 次正常才恢复；超过 5 分钟收不到心跳也按网络不可用处理。
   只约束 `ai-review` 组。
@@ -38,7 +39,7 @@ runs-on: ${{ vars.CI_RUNS_ON && fromJSON(vars.CI_RUNS_ON) || 'ubuntu-24.04' }}
 
 ```bash
 curl -H "Authorization: Bearer $HEARTBEAT_TOKEN" https://runner-watchdog.within-tech-homepage-deployment.workers.dev/status
-npx wrangler tail runner-watchdog     # 每分钟一行 JSON 日志
+npx wrangler tail runner-watchdog     # 每次检查每组一行 JSON 日志
 ```
 
 - **暂停某组**：`worker/wrangler.jsonc` 的 `PAUSED` 写组名（逗号分隔）后重新部署。

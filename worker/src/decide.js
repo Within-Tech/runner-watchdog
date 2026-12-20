@@ -42,10 +42,10 @@ export const GROUPS = [
   },
 ];
 
-// 连续几次（每分钟一次）没有在线 runner 才判离线：一次性 VM 换新时会短暂离线。
-export const OFFLINE_AFTER = 2;
-// 判离线后连续几次在线才切回。
-export const ONLINE_AFTER = 3;
+// 连续这么久没有在线 runner 才判离线：一次性 VM 换新时会短暂离线。按时长而不是次数判断，与检查间隔无关。
+export const OFFLINE_AFTER_MS = 60 * 1000;
+// 判离线后连续在线这么久才切回。
+export const ONLINE_AFTER_MS = 2 * 60 * 1000;
 
 export const PROBE = {
   // 最近几次探测里有几次不合格就判网络变差。
@@ -117,31 +117,28 @@ export function networkHealth(net, now) {
 }
 
 // 评估一组 runner：更新离线判断，给出每个变量的目标（self / hosted）与事件。
-export function evaluateGroup(group, prev, obs, net) {
+//   zeroSince：本轮连续无在线 runner 的起点；onlineSince：离线后本轮连续在线的起点。
+export function evaluateGroup(group, prev, obs, net, now) {
   const state = {
     offline: prev.offline ?? false,
-    zeroStreak: prev.zeroStreak ?? 0,
-    onlineStreak: prev.onlineStreak ?? 0,
+    zeroSince: undefined,
+    onlineSince: undefined,
     netHealthy: prev.netHealthy,
   };
   const events = [];
 
   if (obs.online === 0) {
-    state.zeroStreak += 1;
-    state.onlineStreak = 0;
-    if (!state.offline && state.zeroStreak >= OFFLINE_AFTER) {
+    state.zeroSince = prev.zeroSince ?? now;
+    if (!state.offline && now - state.zeroSince >= OFFLINE_AFTER_MS) {
       state.offline = true;
       events.push({ type: "offline" });
     }
-  } else {
-    state.zeroStreak = 0;
-    if (state.offline) {
-      state.onlineStreak += 1;
-      if (state.onlineStreak >= ONLINE_AFTER) {
-        state.offline = false;
-        state.onlineStreak = 0;
-        events.push({ type: "online", online: obs.online });
-      }
+  } else if (state.offline) {
+    state.onlineSince = prev.onlineSince ?? now;
+    if (now - state.onlineSince >= ONLINE_AFTER_MS) {
+      state.offline = false;
+      state.onlineSince = undefined;
+      events.push({ type: "online", online: obs.online });
     }
   }
 

@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { GROUPS, PROBE, countRunners, evaluateGroup, networkHealth, updateNetwork } from "../src/decide.js";
+import {
+  GROUPS,
+  OFFLINE_AFTER_MS,
+  ONLINE_AFTER_MS,
+  PROBE,
+  countRunners,
+  evaluateGroup,
+  networkHealth,
+  updateNetwork,
+} from "../src/decide.js";
 
 const ai = GROUPS.find((g) => g.key === "ai-review");
 const ios = GROUPS.find((g) => g.key === "ios-host");
@@ -33,29 +42,39 @@ test("空闲槽位：CI 需要 1 个、AI Review 需要 2 个", () => {
   });
 });
 
-test("连续两次没有在线 runner 才判离线，连续三次在线才恢复", () => {
-  let r = evaluateGroup(ios, {}, { online: 0, busy: 0 }, healthy);
-  assert.equal(r.state.offline, false);
+test("连续 60 秒没有在线 runner 才判离线，连续在线 2 分钟才恢复（按时长，与检查间隔无关）", () => {
+  const off = { online: 0, busy: 0 };
+  const on = { online: 1, busy: 0 };
+  let r = evaluateGroup(ios, {}, off, healthy, 0);
+  for (const t of [15_000, 30_000, 45_000]) {
+    r = evaluateGroup(ios, r.state, off, healthy, t);
+    assert.equal(r.state.offline, false, `${t}ms 仍未判离线`);
+  }
   assert.equal(r.desired.MOBILE_RUNS_ON.target, "self");
-  r = evaluateGroup(ios, r.state, { online: 0, busy: 0 }, healthy);
+  r = evaluateGroup(ios, r.state, off, healthy, OFFLINE_AFTER_MS);
   assert.equal(r.state.offline, true);
   assert.deepEqual(r.events, [{ type: "offline" }]);
   assert.equal(r.desired.MOBILE_RUNS_ON.target, "hosted");
-  for (let i = 1; i <= 2; i += 1) {
-    r = evaluateGroup(ios, r.state, { online: 1, busy: 0 }, healthy);
-    assert.equal(r.state.offline, true, `第 ${i} 次在线仍保持离线`);
-  }
-  r = evaluateGroup(ios, r.state, { online: 1, busy: 0 }, healthy);
+  const back = 100_000;
+  r = evaluateGroup(ios, r.state, on, healthy, back);
+  r = evaluateGroup(ios, r.state, on, healthy, back + ONLINE_AFTER_MS - 15_000);
+  assert.equal(r.state.offline, true);
+  r = evaluateGroup(ios, r.state, on, healthy, back + ONLINE_AFTER_MS);
   assert.equal(r.state.offline, false);
   assert.deepEqual(r.events, [{ type: "online", online: 1 }]);
 });
 
-test("中途掉线会清零恢复计数", () => {
-  let s = { offline: true, onlineStreak: 2, zeroStreak: 0 };
-  s = evaluateGroup(ios, s, { online: 0, busy: 0 }, healthy).state;
-  assert.equal(s.onlineStreak, 0);
-  s = evaluateGroup(ios, s, { online: 1, busy: 0 }, healthy).state;
-  assert.equal(s.offline, true);
+test("中途掉线会让恢复重新计时，短暂恢复在线也会让离线重新计时", () => {
+  let s = { offline: true, onlineSince: 0 };
+  s = evaluateGroup(ios, s, { online: 0, busy: 0 }, healthy, 60_000).state;
+  assert.equal(s.onlineSince, undefined);
+  s = evaluateGroup(ios, s, { online: 1, busy: 0 }, healthy, 75_000).state;
+  assert.equal(s.onlineSince, 75_000);
+  let t = evaluateGroup(ios, {}, { online: 0, busy: 0 }, healthy, 0).state;
+  t = evaluateGroup(ios, t, { online: 1, busy: 0 }, healthy, 30_000).state;
+  t = evaluateGroup(ios, t, { online: 0, busy: 0 }, healthy, 45_000).state;
+  t = evaluateGroup(ios, t, { online: 0, busy: 0 }, healthy, 90_000).state;
+  assert.equal(t.offline, false, "从 45s 起算，90s 时还不到 60 秒");
 });
 
 test("网络变差只影响带 probe 的组，并在变化时发事件", () => {
