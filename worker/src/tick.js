@@ -22,6 +22,7 @@ export async function runTick({ env, storage, fetchImpl = fetch, now = Date.now(
   const net = networkHealth(await storage.get("net"), now);
   const runners = await gh.listRunners();
   const notes = [];
+  let errors = 0;
 
   for (const group of groups) {
     if (paused.has(group.key)) {
@@ -32,12 +33,13 @@ export async function runTick({ env, storage, fetchImpl = fetch, now = Date.now(
     try {
       notes.push(...(await runGroup({ group, all, key, storage, runners, net, gh, now, log, dry })));
     } catch (e) {
+      errors += 1;
       log(JSON.stringify({ group: group.key, error: String(e?.message ?? e) }));
     }
   }
 
   for (const n of notes) await notify(env, n, { dry, fetchImpl, log });
-  return { used: gh.used() };
+  return { used: gh.used(), errors };
 }
 
 async function runGroup({ group, all, key, storage, runners, net, gh, now, log, dry }) {

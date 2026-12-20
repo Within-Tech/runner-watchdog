@@ -3,7 +3,8 @@
 //   Controller.tick()，按 runner 在线、空闲槽位与 Mac mini 网络决定组织变量。
 //   POST /heartbeat：Mac mini 上报到 GitHub 的探测结果。
 //   GET  /status：查看当前状态。
-// 两个 HTTP 接口都要 Authorization: Bearer <HEARTBEAT_TOKEN>。
+//   GET  /health：不需鉴权，供 Uptime Kuma 探活；最近一次完全成功的检查在 HEALTHY_WITHIN_MS 内则 200，否则 503。
+// /heartbeat 与 /status 要 Authorization: Bearer <HEARTBEAT_TOKEN>。
 // 状态放在单个 Durable Object 里：心跳每分钟写一次，KV 免费额度不够；单实例也保证只有一个决策方。
 
 import { DurableObject } from "cloudflare:workers";
@@ -16,7 +17,9 @@ export class Controller extends DurableObject {
     if (this.busyUntil && Date.now() < this.busyUntil) return { skipped: true };
     this.busyUntil = Date.now() + 5 * 60 * 1000;
     try {
-      return await runTick({ env: this.env, storage: this.ctx.storage });
+      const result = await runTick({ env: this.env, storage: this.ctx.storage });
+      if (result.errors === 0) await this.ctx.storage.put("lastOkAt", Date.now());
+      return result;
     } catch (e) {
       console.log(JSON.stringify({ tick_error: String(e?.stack ?? e) }));
       return { error: String(e) };
@@ -29,6 +32,12 @@ export class Controller extends DurableObject {
     const next = updateNetwork(await this.ctx.storage.get("net"), sample, Date.now());
     await this.ctx.storage.put("net", next);
     return next;
+  }
+
+  async health() {
+    const lastOkAt = await this.ctx.storage.get("lastOkAt");
+    const age = lastOkAt == null ? null : Math.round((Date.now() - lastOkAt) / 1000);
+    return { ok: age != null && age * 1000 <= HEALTHY_WITHIN_MS, last_ok_seconds_ago: age };
   }
 
   async status() {
@@ -47,6 +56,9 @@ export class Controller extends DurableObject {
 
 // 每分钟检查几次。改这里即可调整间隔；离线判断按时长计，不受影响。
 const TICKS_PER_MINUTE = 4;
+// 这么久没有一次完全成功的检查（任何一组报错都不算成功）就判不健康：偶发一两次 GitHub 5xx 不报警，
+// Worker 停摆、token 失效或持续报错时 3 分钟内报警。
+const HEALTHY_WITHIN_MS = 3 * 60 * 1000;
 
 const controller = (env) => env.CONTROLLER.get(env.CONTROLLER.idFromName("controller"));
 
@@ -78,8 +90,12 @@ export default {
   },
 
   async fetch(request, env) {
-    if (!authorized(request, env.HEARTBEAT_TOKEN)) return new Response("unauthorized\n", { status: 401 });
     const { pathname } = new URL(request.url);
+    if (request.method === "GET" && pathname === "/health") {
+      const health = await controller(env).health();
+      return Response.json(health, { status: health.ok ? 200 : 503 });
+    }
+    if (!authorized(request, env.HEARTBEAT_TOKEN)) return new Response("unauthorized\n", { status: 401 });
     if (request.method === "POST" && pathname === "/heartbeat") {
       const sample = parseSample(await request.json().catch(() => null));
       if (!sample) return new Response("bad heartbeat\n", { status: 400 });

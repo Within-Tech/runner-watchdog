@@ -227,8 +227,9 @@ test("一组出错不影响其他组", async () => {
   gh.setRunners("ios-host", 0);
   gh.setRunners("ai-review", 6, 6);
   gh.fail["DELETE actions/variables/MOBILE_RUNS_ON"] = 5;
-  await tick();
-  await tick(); // ios-host 判离线，删除失败
+  assert.equal((await tick()).errors, 0);
+  const result = await tick(); // ios-host 判离线，删除失败
+  assert.equal(result.errors, 1, "计入错误，/health 据此判不健康");
   assert.ok(logs.some((l) => l.includes('"group":"ios-host","error"')));
   assert.equal(gh.vars.CI_RUNS_ON, undefined, "ai-review 照常切换");
 });

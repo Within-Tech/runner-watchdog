@@ -42,6 +42,7 @@ curl -H "Authorization: Bearer $HEARTBEAT_TOKEN" https://runner-watchdog.within-
 npx wrangler tail runner-watchdog     # 每次检查每组一行 JSON 日志
 ```
 
+- **探活**：`GET /health` 不需鉴权，3 分钟内有一次完全成功的检查返回 200，否则 503，由 Uptime Kuma（status.within.technology）监控。
 - **暂停某组**：`worker/wrangler.jsonc` 的 `PAUSED` 写组名（逗号分隔）后重新部署。
 - **试运行**：`DRY_RUN` 设为 `"true"` 部署，只记录计划中的写操作；试运行的状态与正式状态分开存放。
 
