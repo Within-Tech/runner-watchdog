@@ -28,6 +28,7 @@ runs-on: ${{ vars.CI_RUNS_ON && fromJSON(vars.CI_RUNS_ON) || 'ubuntu-24.04' }}
   请求预算不够时保留进度，下一轮继续。
 - **网络**：Mac mini 上的 [`probe.sh`](mac-mini/probe.sh) 每分钟经本机代理从 GitHub 下载 512 KB，把结果 POST 到 Worker。
   速度只算收到首字节之后的传输阶段；首字节超过 10 秒算失败。
+  每次的探测与上报结果在 Mac mini 的 `~/Library/Logs/plum-runner/probe.log`（超过 1 MB 轮转到 `probe.log.1`）。
   最近 3 次有 2 次失败或低于 100 KB/s 判网络变差，之后连续 5 次正常才恢复；超过 5 分钟收不到心跳也按网络不可用处理。
   只约束 `ai-review` 组。
 - 离线、恢复、网络变差与恢复时发飞书通知（配置了 `FEISHU_WEBHOOK_TOKEN` 时）。
