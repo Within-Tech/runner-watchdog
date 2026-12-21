@@ -95,6 +95,22 @@ export function makeGitHub({ token, org, dry = false, budget = 40, fetchImpl = f
       return r.json.workflow_runs;
     },
 
+    // 最近创建的 run（含进行中的），用于找失败的 run 并判断是否已被更新的提交取代。
+    async listRecentRuns(repo, since) {
+      const created = encodeURIComponent(`>=${new Date(since).toISOString()}`);
+      const r = await call("GET", `repos/${org}/${repo}/actions/runs?per_page=100&created=${created}`);
+      if (r.status === 404) return [];
+      if (r.status !== 200) throw new Error(`列出 ${repo} 的 run 失败：${r.status}`);
+      return r.json.workflow_runs;
+    },
+
+    // job 是否因 runner 失联或被关停而失败（GitHub 写在 job 的 annotation 里）。
+    async runnerLost(repo, jobId) {
+      const r = await call("GET", `repos/${org}/${repo}/check-runs/${jobId}/annotations?per_page=50`);
+      if (r.status !== 200) return false;
+      return r.json.some((a) => /lost communication with the server|received a shutdown signal/i.test(a.message ?? ""));
+    },
+
     async listJobs(repo, id) {
       const { json } = await expect("GET", `repos/${org}/${repo}/actions/runs/${id}/jobs?filter=latest&per_page=100`);
       return json.jobs;
@@ -110,7 +126,7 @@ export function makeGitHub({ token, org, dry = false, budget = 40, fetchImpl = f
       await mutate("POST", `repos/${org}/${repo}/actions/runs/${id}/force-cancel`, undefined, [202]);
     },
 
-    // 只重跑被取消的 job；不行（如 startup_failure）再整个重跑。
+    // 只重跑失败或被取消的 job；不行（如 startup_failure）再整个重跑。
     async rerun(repo, id) {
       const r = await (dry
         ? mutate("POST", `repos/${org}/${repo}/actions/runs/${id}/rerun-failed-jobs`, undefined, [201])

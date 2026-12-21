@@ -18,6 +18,8 @@ function fakeGitHub() {
     runs: {}, // repo -> [{id, status, jobs:[{status, labels}]}]
     calls: [],
     feishu: [],
+    feishuText: [],
+    annotations: {}, // job id -> [{ message }]
     fail: {}, // "METHOD path" -> 剩余失败次数，模拟 GitHub 偶发 5xx
   };
   gh.setRunners = (label, online, busy = 0) => {
@@ -30,7 +32,9 @@ function fakeGitHub() {
   gh.fetch = async (url, init = {}) => {
     const method = init.method ?? "GET";
     if (url.startsWith("https://open.feishu.cn/")) {
-      gh.feishu.push(JSON.parse(init.body).card.header.title.content);
+      const card = JSON.parse(init.body).card;
+      gh.feishu.push(card.header.title.content);
+      gh.feishuText.push(card.elements[0].text.content);
       return json(200, { code: 0 });
     }
     const path = url.replace("https://api.github.com/", "");
@@ -57,6 +61,10 @@ function fakeGitHub() {
       if (body.selected_repository_ids) gh.selected[body.name] = body.selected_repository_ids;
       return json(201, {});
     }
+    if ((m = path.match(/^repos\/Within-Tech\/([\w-]+)\/actions\/runs\?per_page=100&created=/)))
+      return json(200, { workflow_runs: gh.runs[m[1]] ?? [] });
+    if ((m = path.match(/^repos\/Within-Tech\/([\w-]+)\/check-runs\/(\d+)\/annotations/)))
+      return json(200, gh.annotations[m[2]] ?? []);
     if ((m = path.match(/^repos\/Within-Tech\/([\w-]+)\/actions\/runs\?status=(\w+)/)))
       return json(200, { workflow_runs: (gh.runs[m[1]] ?? []).filter((r) => r.status === m[2]) });
     if ((m = path.match(/^repos\/Within-Tech\/([\w-]+)\/actions\/runs\/(\d+)\/jobs/)))
@@ -235,4 +243,95 @@ test("一组出错不影响其他组", async () => {
   assert.equal(result.errors, 1, "计入错误，/health 据此判不健康");
   assert.ok(logs.some((l) => l.includes('"group":"ios-host","error"')));
   assert.equal(gh.vars.CI_RUNS_ON, undefined, "ai-review 照常切换");
+});
+
+// 已完成的失败 run：jobs 的时间用 setup() 的时钟（毫秒）表示。
+const iso = (ms) => new Date(ms).toISOString();
+function failedRun(id, { start, end, labels = ["self-hosted", "ai-review"], event = "pull_request", attempt = 1, conclusion = "failure", jobConclusion = "failure", branch = `b${id}`, created = start } = {}) {
+  return {
+    id,
+    name: "ci",
+    html_url: `https://github.com/Within-Tech/plum_backend/actions/runs/${id}`,
+    status: "completed",
+    conclusion,
+    event,
+    run_attempt: attempt,
+    workflow_id: 7,
+    head_branch: branch,
+    created_at: iso(created),
+    jobs: [{ id: id * 10, status: "completed", conclusion: jobConclusion, labels, started_at: iso(start), completed_at: iso(end) }],
+  };
+}
+const reruns = (gh) => gh.calls.filter((c) => c.endsWith("rerun-failed-jobs"));
+
+test("故障期间失败的 run 自动重跑一次，并发飞书", async () => {
+  const { gh, tick, at } = setup();
+  gh.setRunners("ai-review", 6, 0);
+  await tick();
+  gh.setRunners("ai-review", 0);
+  await tick();
+  await tick(); // 判离线，故障开始
+  gh.runs.plum_backend = [failedRun(5, { start: at() - 120_000, end: at() - 30_000 })];
+  for (let i = 0; i < 3; i += 1) await tick();
+  assert.deepEqual(reruns(gh), ["POST plum_backend/actions/runs/5/rerun-failed-jobs"]);
+  assert.ok(gh.feishu.includes("🔁 已自动重跑 1 个因 Mac mini 故障失败的 run"));
+  assert.match(gh.feishuText.at(-1), /plum_backend · ci.*失败时处于故障期间/);
+  for (let i = 0; i < 4; i += 1) await tick(); // 不重复重跑
+  assert.equal(reruns(gh).length, 1);
+});
+
+test("job 先失败、故障随后才判定，也会重跑", async () => {
+  const { gh, tick, at } = setup();
+  gh.setRunners("ai-review", 6, 0);
+  // runner 被杀，job 立刻失败；Worker 这一轮扫到了它，但还没判离线。
+  gh.runs.plum_backend = [failedRun(6, { start: at(), end: at() + 60_000 })];
+  await tick();
+  assert.equal(reruns(gh).length, 0, "还没判离线时不重跑");
+  gh.setRunners("ai-review", 0);
+  for (let i = 0; i < 4; i += 1) await tick();
+  assert.deepEqual(reruns(gh), ["POST plum_backend/actions/runs/6/rerun-failed-jobs"]);
+});
+
+test("没有故障时普通的失败不重跑；runner 失联的失败照样重跑", async () => {
+  const { gh, tick, at } = setup();
+  gh.setRunners("ai-review", 6, 0);
+  gh.runs.plum_backend = [
+    failedRun(7, { start: at() - 300_000, end: at() - 100_000 }),
+    failedRun(8, { start: at() - 300_000, end: at() - 100_000 }),
+    failedRun(9, { start: at() - 3_000_000, end: at() - 2_000_000 }), // 33 分钟前失败：过时，不重跑
+  ];
+  gh.annotations[80] = [{ message: "The self-hosted runner: macmini-ai-review-3 lost communication with the server." }];
+  gh.annotations[90] = [{ message: "The runner has received a shutdown signal." }];
+  for (let i = 0; i < 4; i += 1) await tick();
+  assert.deepEqual(reruns(gh), ["POST plum_backend/actions/runs/8/rerun-failed-jobs"]);
+  assert.match(gh.feishuText.at(-1), /runner 失联/);
+});
+
+test("不重跑：定时触发、第 2 次尝试、托管 runner、被取消、已被新提交取代的 PR run、故障很久之前的失败", async () => {
+  const { gh, tick, at } = setup();
+  gh.setRunners("ai-review", 6, 0);
+  const t = at();
+  gh.runs.plum_backend = [
+    failedRun(11, { start: t - 600_000, end: t - 500_000 }), // 故障开始前 8 分钟多就结束了
+    failedRun(12, { start: t, end: t + 120_000, event: "schedule" }),
+    failedRun(13, { start: t, end: t + 120_000, attempt: 2 }),
+    failedRun(14, { start: t, end: t + 120_000, labels: ["ubuntu-24.04"] }),
+    failedRun(15, { start: t, end: t + 120_000, conclusion: "cancelled", jobConclusion: "cancelled" }),
+    failedRun(16, { start: t, end: t + 120_000, branch: "same" }),
+    { ...failedRun(17, { start: t, end: t + 120_000, branch: "same", created: t + 1000 }), status: "in_progress", conclusion: null },
+  ];
+  gh.setRunners("ai-review", 0);
+  for (let i = 0; i < 6; i += 1) await tick();
+  assert.deepEqual(reruns(gh), []);
+});
+
+test("网络变差时也取消排在 Mac mini 上的 run 并重跑", async () => {
+  const { gh, storage, tick, at } = setup();
+  gh.setRunners("ai-review", 6, 6);
+  gh.runs.plum_chat = [{ id: 21, status: "queued", jobs: [{ status: "queued", labels: ["self-hosted", "ai-review"] }] }];
+  await storage.put("net", { degraded: true, goodStreak: 0, recent: [{ ok: false, kbps: 30 }], lastAt: at() + 60_000 });
+  await tick();
+  assert.ok(gh.calls.includes("POST plum_chat/actions/runs/21/force-cancel"));
+  await tick();
+  assert.ok(gh.calls.includes("POST plum_chat/actions/runs/21/rerun-failed-jobs"));
 });
