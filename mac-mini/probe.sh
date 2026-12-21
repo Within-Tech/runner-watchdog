@@ -39,11 +39,20 @@ else
   ok=true
 fi
 
-heartbeat=ok
-hb_out=$(curl -sS --max-time 10 -o /dev/null -X POST "$url/heartbeat" \
-  -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
-  --data "{\"ok\":$ok,\"bytes\":$bytes,\"seconds\":$seconds,\"error\":\"$error\"}" 2>&1) ||
-  heartbeat="失败（$(head -n1 <<< "$hb_out" | cut -c1-150)）"
+# 经代理连 workers.dev 偶尔握手失败（SSL_ERROR_SYSCALL），而同一时刻 GitHub 正常；重试最多 3 次。
+# 探测最长 20 秒 + 上报 3×8 秒 + 等待 2×3 秒 = 50 秒，不超过 launchd 的 60 秒间隔。
+heartbeat=""
+for attempt in 1 2 3; do
+  if hb_out=$(curl -sS --max-time 8 -o /dev/null -X POST "$url/heartbeat" \
+    -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
+    --data "{\"ok\":$ok,\"bytes\":$bytes,\"seconds\":$seconds,\"error\":\"$error\"}" 2>&1); then
+    heartbeat=ok
+    (( attempt > 1 )) && heartbeat="ok（第 $attempt 次）"
+    break
+  fi
+  heartbeat="失败（$attempt 次，$(head -n1 <<< "$hb_out" | cut -c1-150)）"
+  (( attempt < 3 )) && sleep 3
+done
 
 # 一行记录探测与上报结果，心跳中断时据此区分是 GitHub 也连不上（代理断了）还是只有 Worker 连不上。
 kbps=$(awk -v b="$bytes" -v s="$seconds" 'BEGIN { printf "%d", b / s / 1024 }')

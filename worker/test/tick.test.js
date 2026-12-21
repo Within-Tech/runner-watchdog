@@ -110,6 +110,8 @@ test("槽位不足时删 AI_REVIEW_RUNS_ON，空出来后按原值重建", async
   await tick(); // 仍不足：不重复删
   assert.equal(gh.calls.length, 1);
   gh.setRunners("ai-review", 6, 1);
+  await tick(); // 刚空出来：先等稳定
+  assert.equal(gh.vars.AI_REVIEW_RUNS_ON, undefined);
   await tick();
   assert.deepEqual(gh.vars.AI_REVIEW_RUNS_ON, { name: "AI_REVIEW_RUNS_ON", value: SELF, visibility: "private" });
   assert.deepEqual(gh.feishu, []); // 槽位切换不通知
@@ -217,6 +219,7 @@ test("删除失败时下一轮重试，不会误以为已切到托管", async ()
   await tick();
   assert.equal(gh.vars.AI_REVIEW_RUNS_ON, undefined);
   gh.setRunners("ai-review", 6, 0);
+  await tick();
   await tick();
   assert.equal(gh.vars.AI_REVIEW_RUNS_ON.value, SELF);
 });

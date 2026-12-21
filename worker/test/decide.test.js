@@ -5,6 +5,7 @@ import {
   OFFLINE_AFTER_MS,
   ONLINE_AFTER_MS,
   PROBE,
+  SLOT_RESTORE_AFTER_MS,
   countRunners,
   evaluateGroup,
   networkHealth,
@@ -75,6 +76,35 @@ test("中途掉线会让恢复重新计时，短暂恢复在线也会让离线�
   t = evaluateGroup(ios, t, { online: 0, busy: 0 }, healthy, 45_000).state;
   t = evaluateGroup(ios, t, { online: 0, busy: 0 }, healthy, 90_000).state;
   assert.equal(t.offline, false, "从 45s 起算，90s 时还不到 60 秒");
+});
+
+test("槽位不足切走后，空闲连续够用 SLOT_RESTORE_AFTER_MS 才切回", () => {
+  const step = (prev, busy, t) => evaluateGroup(ai, prev, { online: 6, busy }, healthy, t);
+  let r = step({}, 6, 0);
+  assert.deepEqual(targets(r), { CI_RUNS_ON: "hosted", AI_REVIEW_RUNS_ON: "hosted" });
+  // 空出来了，但还没稳定：保持托管。
+  r = step(r.state, 3, 15_000);
+  assert.deepEqual(targets(r), { CI_RUNS_ON: "hosted", AI_REVIEW_RUNS_ON: "hosted" });
+  // 又被占满：重新计时。
+  r = step(r.state, 6, 30_000);
+  r = step(r.state, 3, 45_000);
+  r = step(r.state, 3, 45_000 + SLOT_RESTORE_AFTER_MS - 1);
+  assert.deepEqual(targets(r), { CI_RUNS_ON: "hosted", AI_REVIEW_RUNS_ON: "hosted" });
+  r = step(r.state, 3, 45_000 + SLOT_RESTORE_AFTER_MS);
+  assert.deepEqual(targets(r), { CI_RUNS_ON: "self", AI_REVIEW_RUNS_ON: "self" });
+  assert.deepEqual(r.state.slotHeld, {});
+  // 只有 AI Review 不够（空闲 1 个）：CI 不受影响，AI Review 按自己的计时切回。
+  r = step(r.state, 5, 200_000);
+  assert.deepEqual(targets(r), { CI_RUNS_ON: "self", AI_REVIEW_RUNS_ON: "hosted" });
+  r = step(r.state, 4, 215_000);
+  assert.deepEqual(targets(r), { CI_RUNS_ON: "self", AI_REVIEW_RUNS_ON: "hosted" });
+  r = step(r.state, 4, 215_000 + SLOT_RESTORE_AFTER_MS);
+  assert.deepEqual(targets(r), { CI_RUNS_ON: "self", AI_REVIEW_RUNS_ON: "self" });
+});
+
+test("从未因槽位切走时，槽位够用直接走自托管", () => {
+  const r = evaluateGroup(ai, {}, { online: 6, busy: 4 }, healthy, 0);
+  assert.deepEqual(targets(r), { CI_RUNS_ON: "self", AI_REVIEW_RUNS_ON: "self" });
 });
 
 test("网络变差只影响带 probe 的组，并在变化时发事件", () => {

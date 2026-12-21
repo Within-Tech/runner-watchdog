@@ -22,13 +22,13 @@ runs-on: ${{ vars.CI_RUNS_ON && fromJSON(vars.CI_RUNS_ON) || 'ubuntu-24.04' }}
 ## 工作方式
 
 - **切到托管**：记下变量的值与可见范围（selected 时含仓库列表）后删除；**切回**：按记录原样重建。只恢复自己删掉的变量。
-- **空闲槽位** = 槽位数 − 忙碌的 runner 数。槽位切换频繁，不发通知。
+- **空闲槽位** = 槽位数 − 忙碌的 runner 数。不足时立即切到托管；重新够用后要连续保持 1 分钟才切回，避免高峰期来回切。不发通知。
 - **离线**：连续 60 秒没有在线 runner 判离线，连续在线 2 分钟后切回（按时长计，与检查间隔无关）。离线期间还会扫描该组用到的仓库，
   把仍在排队等自托管 runner 的 run force-cancel 后重跑（已排队 job 的 runner 在排队时就已确定，删变量不影响它们）。
   请求预算不够时保留进度，下一轮继续。
 - **网络**：Mac mini 上的 [`probe.sh`](mac-mini/probe.sh) 每分钟经本机代理从 GitHub 下载 512 KB，把结果 POST 到 Worker。
   速度只算收到首字节之后的传输阶段；首字节超过 10 秒算失败。
-  每次的探测与上报结果在 Mac mini 的 `~/Library/Logs/plum-runner/probe.log`（超过 1 MB 轮转到 `probe.log.1`）。
+  上报 Worker 失败时重试，最多 3 次。每次的探测与上报结果在 Mac mini 的 `~/Library/Logs/plum-runner/probe.log`（超过 1 MB 轮转到 `probe.log.1`）。
   最近 3 次有 2 次失败或低于 100 KB/s 判网络变差，之后连续 5 次正常才恢复；超过 5 分钟收不到心跳也按网络不可用处理。
   只约束 `ai-review` 组。
 - 离线、恢复、网络变差与恢复时发飞书通知（配置了 `FEISHU_WEBHOOK_TOKEN` 时）。
