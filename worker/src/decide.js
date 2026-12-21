@@ -46,6 +46,9 @@ export const GROUPS = [
 export const OFFLINE_AFTER_MS = 60 * 1000;
 // 判离线后连续在线这么久才切回。
 export const ONLINE_AFTER_MS = 2 * 60 * 1000;
+// 槽位不足切到托管后，空闲槽位连续够用这么久才切回。高峰期槽位一空出来就被新 job 占满，
+// 不等的话变量会在十几秒内来回切（12-21 上午 13 分钟切了 11 次）。
+export const SLOT_RESTORE_AFTER_MS = 60 * 1000;
 
 export const PROBE = {
   // 最近几次探测里有几次不合格就判网络变差。
@@ -118,13 +121,15 @@ export function networkHealth(net, now) {
 }
 
 // 评估一组 runner：更新离线判断，给出每个变量的目标（self / hosted）与事件。
-//   zeroSince：本轮连续无在线 runner 的起点；onlineSince：离线后本轮连续在线的起点。
+//   zeroSince：本轮连续无在线 runner 的起点；onlineSince：离线后本轮连续在线的起点；
+//   slotHeld：因槽位不足指向托管的变量 → 空闲槽位重新够用的起点（仍不足时为 null）。
 export function evaluateGroup(group, prev, obs, net, now) {
   const state = {
     offline: prev.offline ?? false,
     zeroSince: undefined,
     onlineSince: undefined,
     netHealthy: prev.netHealthy,
+    slotHeld: {},
   };
   const events = [];
 
@@ -155,9 +160,16 @@ export function evaluateGroup(group, prev, obs, net, now) {
   for (const v of group.vars) {
     if (state.offline) desired[v.name] = { target: "hosted", reason: "runner 全部离线" };
     else if (group.probe && !net.healthy) desired[v.name] = { target: "hosted", reason: net.reason };
-    else if (v.minFree && free < v.minFree)
+    else if (v.minFree && free < v.minFree) {
       desired[v.name] = { target: "hosted", reason: `空闲槽位 ${free} 个，不足 ${v.minFree} 个` };
-    else desired[v.name] = { target: "self", reason: "" };
+      state.slotHeld[v.name] = null;
+    } else if (v.minFree && prev.slotHeld?.[v.name] !== undefined) {
+      const since = prev.slotHeld[v.name] ?? now;
+      if (now - since < SLOT_RESTORE_AFTER_MS) {
+        desired[v.name] = { target: "hosted", reason: `空闲槽位 ${free} 个，稳定后切回` };
+        state.slotHeld[v.name] = since;
+      } else desired[v.name] = { target: "self", reason: "" };
+    } else desired[v.name] = { target: "self", reason: "" };
   }
   return { state, desired, events, free };
 }
