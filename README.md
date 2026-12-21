@@ -23,16 +23,20 @@ runs-on: ${{ vars.CI_RUNS_ON && fromJSON(vars.CI_RUNS_ON) || 'ubuntu-24.04' }}
 
 - **切到托管**：记下变量的值与可见范围（selected 时含仓库列表）后删除；**切回**：按记录原样重建。只恢复自己删掉的变量。
 - **空闲槽位** = 槽位数 − 忙碌的 runner 数。不足时立即切到托管；重新够用后要连续保持 1 分钟才切回，避免高峰期来回切。不发通知。
-- **离线**：连续 60 秒没有在线 runner 判离线，连续在线 2 分钟后切回（按时长计，与检查间隔无关）。离线期间还会扫描该组用到的仓库，
-  把仍在排队等自托管 runner 的 run force-cancel 后重跑（已排队 job 的 runner 在排队时就已确定，删变量不影响它们）。
-  请求预算不够时保留进度，下一轮继续。
+- **离线**：连续 60 秒没有在线 runner 判离线，连续在线 2 分钟后切回（按时长计，与检查间隔无关）。
+- **排队救援**：离线或网络变差期间（统称故障）扫描该组用到的仓库，把仍在排队等自托管 runner 的 run force-cancel 后重跑
+  （已排队 job 的 runner 在排队时就已确定，删变量不影响它们）。请求预算不够时保留进度，下一轮继续。
+- **失败重跑**：每 2 分钟扫一遍这些仓库最近 3 小时的 run，因 Mac mini 故障失败的各自动重跑一次（只重跑失败的 job，发飞书通知）。
+  条件：push / pull_request 触发（定时、手动触发的不碰）、第 1 次尝试、结论 failure / timed_out、PR 分支上没有更新的 run，
+  且有失败的 job 跑在自托管 runner 上，并且它的运行时段与该组故障时段（前后各放宽 5 分钟）重叠，或 GitHub 记录 runner 失联
+  （`lost communication with the server` / `received a shutdown signal`）。普通的测试失败不会重跑。
 - **网络**：Mac mini 上的 [`probe.sh`](mac-mini/probe.sh) 每分钟经本机代理从 GitHub 下载 512 KB，把结果 POST 到 Worker。
   速度只算收到首字节之后的传输阶段；首字节超过 10 秒算失败。
   上报 Worker 失败时重试，最多 3 次。每次的探测与上报结果在 Mac mini 的 `~/Library/Logs/plum-runner/probe.log`（超过 1 MB 轮转到 `probe.log.1`）。
   最近 3 次有 2 次失败或低于 100 KB/s 判网络变差，之后连续 5 次正常才恢复；超过 5 分钟收不到心跳也按网络不可用处理。
   只约束 `ai-review` 组。
-- 离线、恢复、网络变差与恢复时发飞书通知（配置了 `FEISHU_WEBHOOK_TOKEN` 时）。
-- 单步失败仍由各仓库 workflow 的托管回退兜底（例如 plum_chat 的 `ci.yml` 与 AI Review）。
+- 离线、恢复、网络变差与恢复、自动重跑时发飞书通知（配置了 `FEISHU_WEBHOOK_TOKEN` 时）。
+- plum_chat 的 `ci.yml` 与 AI Review 在 workflow 内还有托管回退，失败当场换托管 runner 再跑，run 结论为成功，不会再被重跑。
 
 决策逻辑在 [`worker/src/decide.js`](worker/src/decide.js)（纯函数），每分钟的流程在 [`worker/src/tick.js`](worker/src/tick.js)，
 状态存在单个 Durable Object 里。

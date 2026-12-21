@@ -49,6 +49,8 @@ export const ONLINE_AFTER_MS = 2 * 60 * 1000;
 // 槽位不足切到托管后，空闲槽位连续够用这么久才切回。高峰期槽位一空出来就被新 job 占满，
 // 不等的话变量会在十几秒内来回切（12-21 上午 13 分钟切了 11 次）。
 export const SLOT_RESTORE_AFTER_MS = 60 * 1000;
+// 故障时段（离线或网络变差）保留多久，供判断失败的 run 是否发生在故障期间。
+export const INCIDENT_KEEP_MS = 3 * 60 * 60 * 1000;
 
 export const PROBE = {
   // 最近几次探测里有几次不合格就判网络变差。
@@ -123,6 +125,8 @@ export function networkHealth(net, now) {
 // 评估一组 runner：更新离线判断，给出每个变量的目标（self / hosted）与事件。
 //   zeroSince：本轮连续无在线 runner 的起点；onlineSince：离线后本轮连续在线的起点；
 //   slotHeld：因槽位不足指向托管的变量 → 空闲槽位重新够用的起点（仍不足时为 null）。
+//   incidents：最近的故障时段 [{ from, to }]，to 为 null 表示仍在故障中。
+// 返回的 impaired 表示本轮处于故障中（离线，或受探测约束且网络变差）。
 export function evaluateGroup(group, prev, obs, net, now) {
   const state = {
     offline: prev.offline ?? false,
@@ -155,6 +159,15 @@ export function evaluateGroup(group, prev, obs, net, now) {
     state.netHealthy = net.healthy;
   }
 
+  const impaired = state.offline || (group.probe === true && !net.healthy);
+  const incidents = (prev.incidents ?? [])
+    .filter((i) => i.to == null || now - i.to < INCIDENT_KEEP_MS)
+    .map((i) => ({ ...i }));
+  const open = incidents.length > 0 && incidents.at(-1).to == null;
+  if (impaired && !open) incidents.push({ from: now, to: null });
+  if (!impaired && open) incidents.at(-1).to = now;
+  state.incidents = incidents;
+
   const free = group.slots ? Math.max(0, group.slots - obs.busy) : undefined;
   const desired = {};
   for (const v of group.vars) {
@@ -171,5 +184,10 @@ export function evaluateGroup(group, prev, obs, net, now) {
       } else desired[v.name] = { target: "self", reason: "" };
     } else desired[v.name] = { target: "self", reason: "" };
   }
-  return { state, desired, events, free };
+  return { state, desired, events, free, impaired };
+}
+
+// 一个 job 的运行时段 [start, end] 是否与某个故障时段（前后各放宽 margin）重叠。
+export function duringIncident(incidents, start, end, now, margin) {
+  return (incidents ?? []).some((i) => start <= (i.to ?? now) + margin && end >= i.from - margin);
 }
