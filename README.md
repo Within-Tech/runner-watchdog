@@ -30,8 +30,10 @@ runs-on: ${{ vars.CI_RUNS_ON && fromJSON(vars.CI_RUNS_ON) || 'ubuntu-24.04' }}
   条件：push / pull_request 触发（定时、手动触发的不碰）、第 1 次尝试、结论 failure / timed_out、PR 分支上没有更新的 run，
   且有失败的 job 跑在自托管 runner 上，并且它的运行时段与该组故障时段（前后各放宽 5 分钟）重叠，或 GitHub 记录 runner 失联
   （`lost communication with the server` / `received a shutdown signal`）。普通的测试失败不会重跑。
-- **网络**：Mac mini 上的 [`probe.sh`](mac-mini/probe.sh) 每分钟经本机代理从 GitHub 下载 512 KB，把结果 POST 到 Worker。
-  速度只算收到首字节之后的传输阶段；首字节超过 10 秒算失败。
+- **网络**：Mac mini 上的 [`probe.sh`](mac-mini/probe.sh) 每分钟经本机代理做两项探测，对应 CI 里最依赖网络的两类下载，把结果 POST 到 Worker：
+  - 从 GitHub release 下载 512 KB（actions/setup-node 下载 Node 的同一组域名）。速度只算收到首字节之后的传输阶段；首字节超过 10 秒算失败。
+  - 从 github.com 浅拉取 actions/checkout 的固定 tag `v4.2.2`（约 450 KB，actions/checkout 拉代码的同一条路）。失败或超过 10 秒算失败，12 秒强制结束。
+  任一项不合格即本次不合格。
   上报 Worker 失败时重试，最多 3 次。每次的探测与上报结果在 Mac mini 的 `~/Library/Logs/plum-runner/probe.log`（超过 1 MB 轮转到 `probe.log.1`）。
   最近 3 次有 2 次失败或低于 100 KB/s 判网络变差，之后连续 5 次正常才恢复；超过 5 分钟收不到心跳也按网络不可用处理。
   只约束 `ai-review` 组。
