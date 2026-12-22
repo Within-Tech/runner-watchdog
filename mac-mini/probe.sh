@@ -110,11 +110,15 @@ current_node() {
 }
 
 # 组里延迟最低、可用、不是当前节点、近 slow_ttl 秒内没判过慢的节点；没有则输出空。
+# 自建节点（light1）经 proxy-provider「within」加入组，不在 /proxies 里，要从 /providers/proxies 一起找。
 pick_node() {
-  local cur=$1
-  clash "http://clash/proxies" 2>/dev/null | python3 -c '
+  local cur=$1 px pv
+  px=$(mktemp) pv=$(mktemp)
+  clash "http://clash/proxies" > "$px" 2>/dev/null
+  clash "http://clash/providers/proxies" > "$pv" 2>/dev/null
+  python3 -c '
 import json, sys, time
-cur, slow_file, slow_ttl = sys.argv[1], sys.argv[2], float(sys.argv[3])
+cur, px, pv, slow_file, slow_ttl = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], float(sys.argv[5])
 slow = set()
 try:
     for line in open(slow_file):
@@ -122,7 +126,13 @@ try:
         if time.time() - float(t) < slow_ttl: slow.add(n)
 except OSError:
     pass
-p = json.load(sys.stdin)["proxies"]
+p = json.load(open(px))["proxies"]
+try:
+    for prov in json.load(open(pv))["providers"].values():
+        for x in prov.get("proxies") or []:
+            p.setdefault(x["name"], x)
+except (OSError, ValueError, KeyError):
+    pass
 best = []
 for n in p.get("自动切换", {}).get("all", []):
     x = p.get(n)
@@ -131,7 +141,8 @@ for n in p.get("自动切换", {}).get("all", []):
     d = h[-1].get("delay", 0) if h else 0
     if d > 0: best.append((d, n))
 print(min(best)[1] if best else "")
-' "$cur" "$slow_file" "$slow_ttl"
+' "$cur" "$px" "$pv" "$slow_file" "$slow_ttl"
+  rm -f "$px" "$pv"
 }
 
 json_name() { python3 -c 'import json, sys; print(json.dumps({"name": sys.argv[1]}))' "$1"; }
