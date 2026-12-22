@@ -23,6 +23,9 @@ max_ttfb=10
 git_url=https://github.com/actions/checkout
 git_ref=refs/tags/v4.2.2
 max_git=10
+# Clash（mihomo）控制接口与出口所在的代理组：记录本次探测时组里选中的节点，变差时能看出是哪个节点、有没有切换。
+clash_sock=/var/run/clash-verge-service/users/$(id -u)/verge-mihomo.sock
+clash_group=%E8%87%AA%E5%8A%A8%E5%88%87%E6%8D%A2 # 「自动切换」
 # 不读本机 git 配置（insteadOf、凭据助手等），也不弹交互提示。
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
 now() { perl -MTime::HiRes=time -e 'printf "%.3f", time'; }
@@ -62,6 +65,10 @@ else
   ok=true
 fi
 
+node=$(curl -s --max-time 2 --unix-socket "$clash_sock" "http://clash/proxies/$clash_group" 2>/dev/null |
+  sed -n 's/.*"now":"\([^"]*\)".*/\1/p' | tr -d '"\\')
+node=${node:-unknown}
+
 gdir=$(mktemp -d)
 trap 'rm -rf "$gdir"' EXIT
 gstart=$(now)
@@ -89,7 +96,7 @@ heartbeat=""
 for attempt in 1 2 3; do
   if hb_out=$(curl -sS --max-time 8 -o /dev/null -X POST "$url/heartbeat" \
     -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
-    --data "{\"ok\":$ok,\"bytes\":$bytes,\"seconds\":$seconds,\"error\":\"$error\"}" 2>&1); then
+    --data "{\"ok\":$ok,\"bytes\":$bytes,\"seconds\":$seconds,\"error\":\"$error\",\"node\":\"$node\"}" 2>&1); then
     heartbeat=ok
     (( attempt > 1 )) && heartbeat="ok（第 $attempt 次）"
     break
@@ -100,4 +107,4 @@ done
 
 # 一行记录探测与上报结果，心跳中断时据此区分是 GitHub 也连不上（代理断了）还是只有 Worker 连不上。
 kbps=$(awk -v b="$bytes" -v s="$seconds" 'BEGIN { printf "%d", b / s / 1024 }')
-echo "$(date '+%F %T') ok=$ok http=${code:-none} ttfb=$(printf %.2f "$ttfb")s transfer=${seconds}s ${kbps}KB/s git=${git_s}s heartbeat=$heartbeat${error:+ error=$error}"
+echo "$(date '+%F %T') ok=$ok http=${code:-none} ttfb=$(printf %.2f "$ttfb")s transfer=${seconds}s ${kbps}KB/s git=${git_s}s heartbeat=$heartbeat node=\"$node\"${error:+ error=$error}"
