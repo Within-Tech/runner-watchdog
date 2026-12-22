@@ -158,3 +158,15 @@ test("networkHealth：未上报不限制，心跳中断按不可用", () => {
   assert.equal(stale.healthy, false);
   assert.match(stale.reason, /心跳/);
 });
+
+test("网络变差的原因带上探测时的代理节点", () => {
+  let net;
+  for (const t of [1, 2]) net = updateNetwork(net, { ok: false, bytes: 0, seconds: 15, error: "超时", node: "light1" }, t);
+  const h = networkHealth(net, 3);
+  assert.equal(h.healthy, false);
+  assert.match(h.reason, /0 KB\/s，超时，代理节点 light1）$/);
+  // 旧版探测不带节点时不显示
+  let old;
+  for (const t of [1, 2]) old = updateNetwork(old, { ok: false, bytes: 0, seconds: 15, error: "超时" }, t);
+  assert.doesNotMatch(networkHealth(old, 3).reason, /代理节点/);
+});

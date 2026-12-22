@@ -34,8 +34,11 @@ runs-on: ${{ vars.CI_RUNS_ON && fromJSON(vars.CI_RUNS_ON) || 'ubuntu-24.04' }}
   - 从 GitHub release 下载 512 KB（actions/setup-node 下载 Node 的同一组域名）。速度只算收到首字节之后的传输阶段；首字节超过 10 秒算失败。
   - 从 github.com 浅拉取 actions/checkout 的固定 tag `v4.2.2`（约 450 KB，actions/checkout 拉代码的同一条路）。失败或超过 10 秒算失败，12 秒强制结束。
   任一项不合格即本次不合格。
+  不合格时**先在本机换代理节点**：把 Clash「自动切换」临时固定到延迟最低、近 1 小时没判过慢的另一个节点并立即复测，
+  合格就上报合格，Worker 不切 runner；一次运行最多换 2 个节点，仍不合格才上报不合格。固定 60 分钟后解除，恢复按延迟自动选。
+  日志里 `node="…"` 是探测时的节点，`switch="A → B；"` 是本次换节点记录；网络变差的飞书通知会带上节点名。
   上报 Worker 失败时重试，最多 3 次。每次的探测与上报结果在 Mac mini 的 `~/Library/Logs/plum-runner/probe.log`（超过 1 MB 轮转到 `probe.log.1`）。
-  最近 3 次有 2 次失败或低于 100 KB/s 判网络变差，之后连续 5 次正常才恢复；超过 5 分钟收不到心跳也按网络不可用处理。
+  Worker 侧：最近 3 次有 2 次失败或低于 100 KB/s 判网络变差，之后连续 5 次正常才恢复；超过 5 分钟收不到心跳也按网络不可用处理。
   只约束 `ai-review` 组。
 - 离线、恢复、网络变差与恢复、自动重跑时发飞书通知（配置了 `FEISHU_WEBHOOK_TOKEN` 时）。
 - plum_chat 的 `ci.yml` 与 AI Review 在 workflow 内还有托管回退，失败当场换托管 runner 再跑，run 结论为成功，不会再被重跑。

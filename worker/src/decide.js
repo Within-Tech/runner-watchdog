@@ -92,6 +92,7 @@ export function updateNetwork(prev, sample, now) {
       ok,
       kbps: sample.seconds > 0 ? Math.round(sample.bytes / sample.seconds / 1024) : 0,
       error: sample.error || undefined,
+      node: sample.node || undefined,
     },
   ].slice(-PROBE.window);
   let degraded = prev?.degraded ?? false;
@@ -116,7 +117,7 @@ export function networkHealth(net, now) {
     const last = net.recent.at(-1);
     return {
       healthy: false,
-      reason: `到 GitHub 的探测不合格（最近一次 ${last.kbps} KB/s${last.error ? `，${last.error}` : ""}）`,
+      reason: `到 GitHub 的探测不合格（最近一次 ${last.kbps} KB/s${last.error ? `，${last.error}` : ""}${last.node ? `，代理节点 ${last.node}` : ""}）`,
     };
   }
   return { healthy: true, reason: "" };
