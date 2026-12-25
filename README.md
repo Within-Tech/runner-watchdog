@@ -33,6 +33,8 @@ runs-on: ${{ vars.CI_RUNS_ON && fromJSON(vars.CI_RUNS_ON) || 'ubuntu-24.04' }}
 - **网络**：Mac mini 上的 [`probe.sh`](mac-mini/probe.sh) 每分钟经本机代理做两项探测，对应 CI 里最依赖网络的两类下载，把结果 POST 到 Worker：
   - 从 GitHub release 下载 512 KB（actions/setup-node 下载 Node 的同一组域名）。速度只算收到首字节之后的传输阶段；首字节超过 10 秒算失败。
   - 从 github.com 浅拉取 actions/checkout 的固定 tag `v4.2.2`（约 450 KB，actions/checkout 拉代码的同一条路）。失败或超过 10 秒算失败，12 秒强制结束。
+  - 与 runner 连接的 Actions 服务完成 HTTPS 握手：`broker.actions.githubusercontent.com`（等任务）和 `pipelines…actions.githubusercontent.com`
+    （建会话，主机名从 runner 诊断日志读取）。12-23 曾出现 runner 连 pipelines 全部 SSL 失败、下载与 git 却正常的情况。
   任一项不合格即本次不合格。
   不合格时**先在本机换代理节点**：把 Clash「自动切换」临时固定到延迟最低、近 1 小时没判过慢的另一个节点并立即复测，
   合格就上报合格，Worker 不切 runner；一次运行最多换 2 个节点，仍不合格才上报不合格。固定 60 分钟后解除，恢复按延迟自动选。
