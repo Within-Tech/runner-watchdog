@@ -2,7 +2,9 @@
 # Mac mini 网络探测：launchd 每分钟运行一次。经本机代理（与 runner VM 同一出口）做两项探测，
 # 对应 CI 里最依赖网络的两类下载，任一项不合格即本次不合格：
 #   1. 从 GitHub release 下载 512 KB（actions/setup-node 下载 Node 的同一组域名），速度低于 100 KB/s 不合格；
-#   2. 从 github.com 浅拉取一个固定 tag（actions/checkout 拉代码的同一条路，git smart HTTP）。
+#   2. 从 github.com 浅拉取一个固定 tag（actions/checkout 拉代码的同一条路，git smart HTTP）；
+#   3. 与 runner 连接的 Actions 服务完成 HTTPS 握手（broker 等任务、pipelines 建会话）。12-23 22:51–23:01
+#      所有 runner 连 pipelines 报 SSL 错误掉线 10 分钟，而下载与 git 探测都正常。
 # 下载速度只算收到首字节之后的传输阶段：跳转、建连和 TLS 经代理要 1.5–4 秒且波动大，
 # 算进去会把正常网络测成 100 KB/s 上下而误报；连接卡住单独用首字节超过 10 秒判定。
 #
@@ -28,6 +30,10 @@ min_kbps=100
 git_url=https://github.com/actions/checkout
 git_ref=refs/tags/v4.2.2
 max_git=10
+# runner 连接的 Actions 服务。pipelines 的主机名按组织分配，从 runner 最新的诊断日志里读，读不到用已知值。
+pipelines_url=$(grep -ahoE 'https://pipelines[a-z0-9]+\.actions\.githubusercontent\.com' \
+  $(ls -t "$HOME"/android-runner/_diag/Runner_*.log "$HOME"/ios-runner/_diag/Runner_*.log 2>/dev/null | head -1) 2>/dev/null | head -1)
+actions_urls="https://broker.actions.githubusercontent.com/ ${pipelines_url:-https://pipelinesghubeus12.actions.githubusercontent.com}/"
 # Clash（mihomo）控制接口与出口所在的代理组。
 clash_sock=/var/run/clash-verge-service/users/$(id -u)/verge-mihomo.sock
 clash_group=%E8%87%AA%E5%8A%A8%E5%88%87%E6%8D%A2 # 「自动切换」
@@ -35,7 +41,7 @@ clash_group=%E8%87%AA%E5%8A%A8%E5%88%87%E6%8D%A2 # 「自动切换」
 fix_ttl=3600
 slow_ttl=3600
 max_switch=2
-switch_deadline=35
+switch_deadline=40
 fixed_file=$conf/node-fixed-at
 slow_file=$conf/slow-nodes # 每行「时间戳<TAB>节点名」
 # 不读本机 git 配置（insteadOf、凭据助手等），也不弹交互提示。
@@ -56,10 +62,10 @@ with_timeout() {
 }
 clash() { curl -s --max-time 3 --unix-socket "$clash_sock" "$@"; }
 
-# 探测一次当前出口，设置 ok、error、code、bytes、seconds、ttfb、kbps、git_s。
-# 参数：下载超时秒数、git 强制结束秒数（判定仍按 max_ttfb、max_git、min_kbps）。
+# 探测一次当前出口，设置 ok、error、code、bytes、seconds、ttfb、kbps、git_s、actions_s。
+# 参数：下载超时秒数、git 强制结束秒数、Actions 服务每个地址的超时秒数（判定仍按 max_ttfb、max_git、min_kbps）。
 probe() {
-  local dl_timeout=$1 git_timeout=$2 out rc total git_out git_rc gstart gdir git_error=""
+  local dl_timeout=$1 git_timeout=$2 act_timeout=$3 out rc total git_out git_rc gstart gdir git_error="" u a_out a_rc a_err=""
   out=$(curl -sS -o /dev/null -L -r "0-$((want - 1))" --max-time "$dl_timeout" \
     -w '%{http_code} %{size_download} %{time_total} %{time_starttransfer}' "$asset" 2>&1)
   rc=$?
@@ -102,6 +108,23 @@ probe() {
   if [[ -n $git_error ]]; then
     ok=false
     error="${error:+${error}；}${git_error}"
+  fi
+
+  # 能完成 TLS 握手、拿到任何 HTTP 响应（正常是 404）就算连得上。
+  actions_s=""
+  for u in $actions_urls; do
+    a_out=$(curl -sS -o /dev/null --max-time "$act_timeout" -w '%{time_total}' "$u" 2>&1)
+    a_rc=$?
+    if [[ $a_rc -eq 0 ]]; then
+      actions_s="${actions_s:+${actions_s}/}$(printf %.2f "$a_out")"
+    else
+      actions_s="${actions_s:+${actions_s}/}x"
+      a_err="${a_err:+${a_err}；}Actions 服务 $(sed -E 's#https://([^/]+)/.*#\1#' <<< "$u") 连不上：$(head -n1 <<< "$a_out" | tr -d '"\\' | cut -c1-100)"
+    fi
+  done
+  if [[ -n $a_err ]]; then
+    ok=false
+    error="${error:+${error}；}${a_err}"
   fi
 }
 
@@ -161,7 +184,7 @@ if [[ -f $fixed_file ]] && (( $(date +%s) - $(cat "$fixed_file") > fix_ttl )); t
   node=${node:-unknown}
 fi
 
-probe 15 12
+probe 15 12 8
 first_error=$error
 
 # 当前节点不合格：记为慢节点，换到另一个节点并立即复测。
@@ -179,7 +202,7 @@ while [[ $ok != true && $node != unknown && $tries -lt $max_switch ]] &&
   node=$next
   tries=$((tries + 1))
   sleep 1
-  probe 8 8
+  probe 8 8 6
 done
 # 只保留近 slow_ttl 秒的慢节点记录。
 if [[ -f $slow_file ]]; then
@@ -206,4 +229,4 @@ for attempt in 1 2 3; do
 done
 
 # 一行记录探测、换节点与上报结果。
-echo "$(date '+%F %T') ok=$ok http=${code:-none} ttfb=$(printf %.2f "$ttfb")s transfer=${seconds}s ${kbps}KB/s git=${git_s}s heartbeat=$heartbeat node=\"$node\"${switch:+ switch=\"$switch\"}${error:+ error=$error}"
+echo "$(date '+%F %T') ok=$ok http=${code:-none} ttfb=$(printf %.2f "$ttfb")s transfer=${seconds}s ${kbps}KB/s git=${git_s}s actions=${actions_s}s heartbeat=$heartbeat node=\"$node\"${switch:+ switch=\"$switch\"}${error:+ error=$error}"
